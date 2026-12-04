@@ -740,6 +740,7 @@ static VkPresentModeKHR wanted_present_mode(void) {
              : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR
              : !strcmp(e, "relaxed")   ? VK_PRESENT_MODE_FIFO_RELAXED_KHR
                                        : VK_PRESENT_MODE_FIFO_KHR;
+    if (g_settings.frame_gen) return VK_PRESENT_MODE_FIFO_KHR;  // (a refresh each: else the game image replaces the generated one)
     int v = g_settings.vsync;
     return by_vsync[v >= 0 && v < VSYNC_COUNT ? v : VSYNC_DEFAULT];
 }
@@ -1213,6 +1214,7 @@ uint64_t renderer_present_count(void);
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 
 static uint64_t frames, total_frames, g_frame_counter;
+static uint64_t g_fg_frames;  // (frame generation) generated frames presented
 uint64_t renderer_present_count(void) { return total_frames; }
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 static float g_shot_crop[4] = {0, 0, 1, 1};
@@ -1269,6 +1271,32 @@ static uint64_t pso_wait(void) {  // ns waited
     return dt;
 }
 
+// The game image (or a generated frame) into the window image begun: render scale and placement, then the draw.
+static void present_place(TexBackend *img) {
+    double dw = g_vk.sc_extent.width, dh = g_vk.sc_extent.height;
+    // render scale + placement in the window: runtime/nvn/output_scale.c (Video page "Upscaler"). A window that
+    // isn't 16:9 shows more of the world (Video > Fill wide screens: the game's views widened, output_scale.c
+    // rt_persp), else the game's 16:9 image fitted into it with bars.
+    // Fullscreen on a size the display has no mode for (runtime/window_size.c): that size, scaled to the screen.
+    OutScale os;
+    int iw, ih;
+    if (winsize_virtual(&iw, &ih) && (iw != (int)dw || ih != (int)dh)) {
+        output_scale(iw, ih, g_settings.wide_view, &os);
+        output_scale_screen(dw, dh, iw, ih, &os);
+    } else {
+        output_scale(dw, dh, g_settings.wide_view, &os);
+    }
+    double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh;
+    float crop[4] = {(float)os.crop[0], (float)os.crop[1], (float)os.crop[2], (float)os.crop[3]};  // (uv origin, size)
+    renderer_set_scale((float)sx, (float)sy);
+    renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
+    renderer_set_shadow_size(shadow_map_size(total_frames + 1));
+    VkCommandBuffer cb = vk_cmd();
+    float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
+    memcpy(g_shot_crop, crop, sizeof crop);
+    vk_present_draw(cb, img, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+}
+
 static void present_locked(NvnTexture *t) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
@@ -1278,6 +1306,34 @@ static void present_locked(NvnTexture *t) {
     g_present_split[1] += SDL_GetTicksNS() - t0;
     t0 += pso_wait();  // (not the acquire's time)
     static const float black[4] = {0, 0, 0, 1};
+    {   // Video > Frame generation: the frame halfway to this one first (exec.c vk_fg_generate), then this one; with
+        // VSync On (forced meanwhile, wanted_present_mode) each waits for its own refresh. Not under the menu.
+        extern TexBackend *vk_fg_generate(TexBackend *cur);
+        extern void vk_fg_reset(void);
+        extern bool menu_is_open(void);
+        TexBackend *gen = NULL;
+        if (g_settings.frame_gen && !menu_is_open()) gen = vk_fg_generate(b);
+        else vk_fg_reset();
+        static long fg_shot = -1;  // (test) SAVAGEWIND_FG_SHOT=<frame>: that generated frame -> build/frames/fg_N.png
+        if (fg_shot < 0) fg_shot = getenv("SAVAGEWIND_FG_SHOT") ? atol(getenv("SAVAGEWIND_FG_SHOT")) : 0;
+        if (gen && fg_shot && (long)total_frames + 1 == fg_shot) {
+            char path[64];
+            mkdir("build/frames", 0755);
+            snprintf(path, sizeof path, "build/frames/fg_%05ld.png", fg_shot);
+            renderer_save_texture_tex(gen, path);
+            snprintf(path, sizeof path, "build/frames/fgcur_%05ld.png", fg_shot);
+            renderer_save_texture_tex(b, path);
+        }
+        if (gen && vk_frame_begin(black)) {
+            present_place(gen);
+            vr_sync();
+            menu_render((void *)vk_cmd(), g_vk.sc_extent.width, g_vk.sc_extent.height);
+            vk_frame_end(NULL);
+            g_fg_frames++;
+            extern void perfmon_fg_frame(void);
+            perfmon_fg_frame();
+        }
+    }
     bool have = vk_frame_begin(black);
     uint64_t nd = SDL_GetTicksNS() - t0;
     if (nd > 30000000) {
@@ -1285,29 +1341,9 @@ static void present_locked(NvnTexture *t) {
         if (warned++ < 20) LOG("[vk] acquire blocked %llums\n", (unsigned long long)(nd / 1000000));
     }
     if (have) {
-        double dw = g_vk.sc_extent.width, dh = g_vk.sc_extent.height;
-        // render scale + placement in the window: runtime/nvn/output_scale.c (Video page "Upscaler"). A window that
-        // isn't 16:9 shows more of the world (Video > Fill wide screens: the game's views widened, output_scale.c
-        // rt_persp), else the game's 16:9 image fitted into it with bars.
-        // Fullscreen on a size the display has no mode for (runtime/window_size.c): that size, scaled to the screen.
-        OutScale os;
-        int iw, ih;
-        if (winsize_virtual(&iw, &ih) && (iw != (int)dw || ih != (int)dh)) {
-            output_scale(iw, ih, g_settings.wide_view, &os);
-            output_scale_screen(dw, dh, iw, ih, &os);
-        } else {
-            output_scale(dw, dh, g_settings.wide_view, &os);
-        }
-        double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh;
-        float crop[4] = {(float)os.crop[0], (float)os.crop[1], (float)os.crop[2], (float)os.crop[3]};  // (uv origin, size)
-        renderer_set_scale((float)sx, (float)sy);
-        renderer_set_scene_scale((float)os.scene_sx, (float)os.scene_sy);
-        renderer_set_shadow_size(shadow_map_size(total_frames + 1));
         VkCommandBuffer cb = vk_cmd();
-        float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
-        memcpy(g_shot_crop, crop, sizeof crop);
         uint64_t td = SDL_GetTicksNS();
-        vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+        present_place(b);
         static long menu_at = -1;
         if (menu_at < 0) menu_at = getenv("SAVAGEWIND_MENU_AT") ? atol(getenv("SAVAGEWIND_MENU_AT")) : 0;
         if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }

@@ -782,6 +782,136 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), texelFetch(t, ip, 0).a);\n"
                "}\n";
     }
+    // ---- frame generation (exec.c vk_fg_generate): luma at 1/4 and 1/8 of the game image, block motion between the
+    // previous game image and this one (coarse at 1/8, refined at 1/4), then the frame halfway between the two.
+    // A motion vector mv (in its level's pixels) says where a block of this image was in the previous one:
+    // cur(x) ~ prev(x + mv); halfway, prev(y + mv/2) ~ cur(y - mv/2).
+    // fg_luma: a.xy = 1 / source size; the 4x4 texels under each output texel, averaged by 4 bilinear taps.
+    if (!strcmp(name, "fg_luma.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  vec2 q = floor(gl_FragCoord.xy) * 4.0;\n"
+               "  vec3 c = texture(t, (q + vec2(1, 1)) * pc.a.xy).rgb + texture(t, (q + vec2(3, 1)) * pc.a.xy).rgb +\n"
+               "           texture(t, (q + vec2(1, 3)) * pc.a.xy).rgb + texture(t, (q + vec2(3, 3)) * pc.a.xy).rgb;\n"
+               "  o = vec4(dot(c * 0.25, vec3(0.299, 0.587, 0.114)));\n"
+               "}\n";
+    }
+    // fg_half: a.xy = 1 / source size; the 2x2 texels under each output texel (one bilinear tap)
+    if (!strcmp(name, "fg_half.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() { o = vec4(texture(t, (floor(gl_FragCoord.xy) * 2.0 + 1.0) * pc.a.xy).r); }\n";
+    }
+    // fg_flow: one output texel per 8x8 block of the level's luma (binding 0 this image's, 1 the previous one's):
+    // the motion vector with the least difference over 16 samples of the block (every other texel), plus a small
+    // cost per texel of motion (flat areas stay still). Binding 2: the predictor field, its vectors x a.w (the coarse
+    // level: last frame's coarse field, x1; the fine level: this frame's coarse field, x2). a.xy = the level's size,
+    // a.z = search radius around 0 (coarse) or around the best predictor (fine), b.x = 1 on the fine level (then
+    // no search around 0, and a sub-texel fit). Out: mv.xy, the cost, 1.
+    if (!strcmp(name, "fg_flow.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D cur;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D prev;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D pred;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float c[16];\n"
+               "ivec2 org, lim;\n"
+               "float cost(ivec2 mv) {\n"
+               "  float s = 0.0;\n"
+               "  for (int i = 0; i < 16; i++) {\n"
+               "    ivec2 q = clamp(org + ivec2(i & 3, i >> 2) * 2 + mv, ivec2(0), lim);\n"
+               "    s += abs(texelFetch(prev, q, 0).r - c[i]);\n"
+               "  }\n"
+               "  return s + 0.004 * float(abs(mv.x) + abs(mv.y));\n"
+               "}\n"
+               "void main() {\n"
+               "  ivec2 blk = ivec2(gl_FragCoord.xy);\n"
+               "  org = blk * 8 + 1;\n"
+               "  lim = ivec2(pc.a.xy) - 1;\n"
+               "  for (int i = 0; i < 16; i++) c[i] = texelFetch(cur, clamp(org + ivec2(i & 3, i >> 2) * 2, ivec2(0), lim), 0).r;\n"
+               "  int r = int(pc.a.z);\n"
+               "  ivec2 psz = textureSize(pred, 0);\n"
+               "  bool fine = pc.b.x > 0.5;\n"
+               "  ivec2 pb = fine ? blk / 2 : blk;\n"
+               "  ivec2 best = ivec2(0);\n"
+               "  float bc = fine ? 1e9 : cost(ivec2(0));\n"
+               "  // predictors: the field's vector here and at the four neighbours\n"
+               "  const ivec2 nb[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));\n"
+               "  for (int k = 0; k < 5; k++) {\n"
+               "    ivec2 mv = ivec2(round(texelFetch(pred, clamp(pb + nb[k], ivec2(0), psz - 1), 0).xy * pc.a.w));\n"
+               "    float cc = cost(mv);\n"
+               "    if (cc < bc) { bc = cc; best = mv; }\n"
+               "  }\n"
+               "  ivec2 center = fine ? best : ivec2(0);\n"
+               "  for (int y = -r; y <= r; y++)\n"
+               "    for (int x = -r; x <= r; x++) {\n"
+               "      ivec2 mv = center + ivec2(x, y);\n"
+               "      float cc = cost(mv);\n"
+               "      if (cc < bc) { bc = cc; best = mv; }\n"
+               "    }\n"
+               "  vec2 f = vec2(best);\n"
+               "  if (fine) {  // a parabola through the costs either side: the sub-texel position\n"
+               "    float l = cost(best - ivec2(1, 0)), rr = cost(best + ivec2(1, 0));\n"
+               "    float u = cost(best - ivec2(0, 1)), d = cost(best + ivec2(0, 1));\n"
+               "    float dx = l - 2.0 * bc + rr, dy = u - 2.0 * bc + d;\n"
+               "    if (dx > 1e-4) f.x += clamp(0.5 * (l - rr) / dx, -0.5, 0.5);\n"
+               "    if (dy > 1e-4) f.y += clamp(0.5 * (u - d) / dy, -0.5, 0.5);\n"
+               "  }\n"
+               "  o = vec4(f, bc, 1.0);\n"
+               "}\n";
+    }
+    // fg_warp: the frame halfway. Binding 0 the previous game image, 1 this one, 2 the fine field (vectors in 1/4
+    // texels). a.xy = 1 / image size, a.z = 4 (field texels -> image texels), b.xy = 1 / (32 x the field's size): a
+    // field texel covers 32x32 image texels. Of the vectors of the four nearest blocks and none, the one whose two
+    // ends agree best; where none agrees (something uncovered or hidden), this image's side.
+    if (!strcmp(name, "fg_warp.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D prev;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D cur;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D field;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+               "void main() {\n"
+               "  vec2 p = gl_FragCoord.xy;\n"
+               "  vec2 fp = p / 32.0 - 0.5;\n"
+               "  ivec2 f0 = ivec2(floor(fp)), fs = textureSize(field, 0);\n"
+               "  vec2 cand[5];\n"
+               "  cand[0] = vec2(0.0);\n"
+               "  for (int k = 0; k < 4; k++)\n"
+               "    cand[k + 1] = texelFetch(field, clamp(f0 + ivec2(k & 1, k >> 1), ivec2(0), fs - 1), 0).xy * pc.a.z;\n"
+               "  vec2 smooth_mv = texture(field, p * pc.b.xy).xy * pc.a.z;\n"
+               "  vec3 bp = vec3(0.0), bc = vec3(0.0);\n"
+               "  float be = 1e9;\n"
+               "  for (int k = 0; k < 6; k++) {\n"
+               "    vec2 mv = k == 5 ? smooth_mv : cand[k];\n"
+               "    vec3 cp = texture(prev, (p + 0.5 * mv) * pc.a.xy).rgb;\n"
+               "    vec3 cc = texture(cur, (p - 0.5 * mv) * pc.a.xy).rgb;\n"
+               "    float e = abs(lum(cp) - lum(cc)) + (k == 5 ? 0.0 : 0.01);\n"
+               "    if (e < be) { be = e; bp = cp; bc = cc; }\n"
+               "  }\n"
+               "  float w = smoothstep(0.04, 0.2, be);\n"
+               "  o = vec4(mix(0.5 * (bp + bc), bc, w), 1.0);\n"
+               "}\n";
+    }
+    // fg_copy: the image as it is (the previous game image kept for the next generated frame)
+    if (!strcmp(name, "fg_copy.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n";
+    }
     // AMD FidelityFX CAS (MIT), contrast-adaptive sharpening without scaling (ffx_cas.h CasFilter, its green-weight
     // path): a 3x3 neighbourhood's soft minimum and maximum set how far each pixel may be pushed away from its cross
     // neighbours, so edges sharpen without halos and flat or noisy areas stay. a.x = sharpness 0..1 (peak -1/8 ..

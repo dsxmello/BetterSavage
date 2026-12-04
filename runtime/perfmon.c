@@ -49,6 +49,15 @@ void perfmon_frame(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static uint64_t g_fg_at[256];  // when each generated frame was presented (a ring)
+static int g_fg_pos;
+void perfmon_fg_frame(void) {
+    pthread_mutex_lock(&g_lock);
+    g_fg_at[g_fg_pos] = plat_now_ns();
+    g_fg_pos = (g_fg_pos + 1) % 256;
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void frames_summary(PerfStats *s) {  // (lock held)
     uint64_t now = plat_now_ns();
     double sum = 0, mx = 0;
@@ -63,6 +72,9 @@ static void frames_summary(PerfStats *s) {  // (lock held)
     s->fps = n && sum > 0 ? (float)(n * 1000.0 / sum) : 0;
     s->frame_ms_avg = n ? (float)(sum / n) : 0;
     s->frame_ms_max = (float)mx;
+    int fg = 0;
+    for (int i = 0; i < 256; i++) fg += g_fg_at[i] && now - g_fg_at[i] <= 1000000000ull;
+    s->shown_fps = s->fps + (float)fg;
     for (int i = 0; i < PERF_HISTORY; i++) {  // oldest first; frames not seen yet read 0
         int age = PERF_HISTORY - 1 - i;
         s->frame_ms[i] = age < g_ring_n ? g_ring[(g_ring_pos - 1 - age + 2 * PERF_HISTORY) % PERF_HISTORY] : 0;

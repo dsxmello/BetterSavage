@@ -5601,8 +5601,8 @@ static VkPipelineLayout post_layout;
 static VkDescriptorSetLayout post_set_layout;
 
 static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
-    static struct { const char *fs; VkFormat f; VkPipeline p; } cache[16];
-    for (int i = 0; i < 16; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt) return cache[i].p;
+    static struct { const char *fs; VkFormat f; VkPipeline p; } cache[32];
+    for (int i = 0; i < 32; i++) if (cache[i].p && cache[i].fs == fs && cache[i].f == fmt) return cache[i].p;
     if (!post_layout) {
         VkDescriptorSetLayoutBinding b[3];
         for (uint32_t i = 0; i < 3; i++)
@@ -5641,14 +5641,14 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
                                        .pColorBlendState = &cb, .pDynamicState = &dy, .layout = post_layout};
     VkPipeline p;
     VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &p));
-    for (int i = 0; i < 16; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].p = p; break; }
+    for (int i = 0; i < 32; i++) if (!cache[i].p) { cache[i].fs = fs; cache[i].f = fmt; cache[i].p = p; break; }
     return p;
 }
 
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS of the presented image; 5, 6: FSR EASU / RCAS of the 3D scene, 7: its CAS
-// sharpening (scene_post).
-enum { POST_IMAGES = 8 };
+// sharpening (scene_post); 8-16: frame generation (vk_fg_generate).
+enum { POST_IMAGES = 17 };
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -5860,6 +5860,72 @@ static void scene_post(Prog *pr, CmdRec *r) {
         lw = b->width; lh = b->height; low = w; loh = h; lcas = g_settings.sharpening;
         return;
     }
+}
+
+// ---- Frame generation (Video > Frame generation; device.c present_locked presents what this returns before the game
+// image). Called once per game image, outside the window image's rendering. Post images: 8 the previous game image,
+// 9 / 10 luma at 1/4 (this / previous, swapping), 11 / 12 at 1/8, 13 / 14 the coarse field (this / last frame's),
+// 15 the fine field, 16 the generated frame. Returns the frame halfway between the previous game image and this one,
+// or NULL: the first one, a new size or format, or after a frame over 100 ms (a load: no motion to follow).
+static bool fg_have;
+void vk_fg_reset(void) { fg_have = false; }
+
+TexBackend *vk_fg_generate(TexBackend *cur) {
+    if (!cur || !cur->image || (cur->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT) || cur->width < 64 || cur->height < 64) {
+        fg_have = false;
+        return NULL;
+    }
+    static int sw;  // which of each pair is this frame's
+    static uint64_t last_ns;
+    uint64_t now = SDL_GetTicksNS();
+    bool long_frame = last_ns && now - last_ns > 100000000ull;
+    last_ns = now;
+    uint32_t w = cur->width, h = cur->height, w4 = (w + 3) / 4, h4 = (h + 3) / 4, w8 = (w4 + 1) / 2, h8 = (h4 + 1) / 2;
+    TexBackend *hist = post_image(8, w, h, cur->format);
+    bool fresh = !fg_have || hist->width != w || hist->height != h;
+    VkCommandBuffer cb = vk_cmd();
+    VkImageView cv = raw_view(cur);
+    const VkFormat lf = VK_FORMAT_R8_UNORM, ff = VK_FORMAT_R16G16B16A16_SFLOAT;
+    sw ^= 1;
+    TexBackend *l4 = post_image(9 + sw, w4, h4, lf), *l4p = post_image(10 - sw, w4, h4, lf);
+    TexBackend *l8 = post_image(11 + sw, w8, h8, lf), *l8p = post_image(12 - sw, w8, h8, lf);
+    uint32_t bw8 = (w8 + 7) / 8, bh8 = (h8 + 7) / 8, bw4 = (w4 + 7) / 8, bh4 = (h4 + 7) / 8;
+    TexBackend *fc = post_image(13 + sw, bw8, bh8, ff), *fcp = post_image(14 - sw, bw8, bh8, ff);
+    TexBackend *fine = post_image(15, bw4, bh4, ff), *out = post_image(16, w, h, cur->format);
+    float pl[8] = {1.0f / w, 1.0f / h};
+    VkImageView in[3] = {cv};
+    post_pass(cb, "fg_luma.frag", in, 1, l4, pl, false);
+    float ph[8] = {1.0f / w4, 1.0f / h4};
+    in[0] = post_view(l4);
+    post_pass(cb, "fg_half.frag", in, 1, l8, ph, false);
+    TexBackend *gen = NULL;
+    static bool pred_ok;  // last frame's coarse field is this run's (else its vectors x 0: no stale predictors)
+    if (!fresh && !long_frame) {
+        float pc8[8] = {(float)w8, (float)h8, 12, pred_ok ? 1.0f : 0.0f, 0};
+        VkImageView fi[3] = {post_view(l8), post_view(l8p), post_view(fcp)};
+        post_pass(cb, "fg_flow.frag", fi, 3, fc, pc8, false);
+        float pc4[8] = {(float)w4, (float)h4, 2, 2, 1};
+        VkImageView ri[3] = {post_view(l4), post_view(l4p), post_view(fc)};
+        post_pass(cb, "fg_flow.frag", ri, 3, fine, pc4, false);
+        float pw[8] = {1.0f / w, 1.0f / h, 4, 0, 1.0f / (32.0f * bw4), 1.0f / (32.0f * bh4)};
+        VkImageView wi[3] = {post_view(hist), cv, post_view(fine)};
+        post_pass(cb, "fg_warp.frag", wi, 3, out, pw, false);
+        gen = out;
+        pred_ok = true;
+    } else {
+        pred_ok = false;
+    }
+    VkImageView ci[3] = {cv};
+    float none[8] = {0};
+    post_pass(cb, "fg_copy.frag", ci, 1, hist, none, false);
+    vk_full_barrier(cb);
+    fg_have = true;
+    {
+        static uint32_t lw, lh;
+        if (w != lw || h != lh) LOG("[fg] frame generation on %ux%u (luma %ux%u, %ux%u blocks)\n", w, h, w4, h4, bw4, bh4);
+        lw = w; lh = h;
+    }
+    return gen;
 }
 
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).

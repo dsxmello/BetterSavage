@@ -672,6 +672,10 @@ static void tab_display(void) {
                    "AMD FSR 1.", false);
     }
 #endif
+    opt_toggle("Frame generation", &g_settings.frame_gen, false,
+               "A frame made on the GPU between every two of the game's, from the motion between them: about twice "
+               "the frames on screen, a little more delay, and some smearing at the edges of moving things and over "
+               "the HUD. VSync stays on while it is.");
     opt_toggle("Asynchronous shaders", &g_settings.async_shaders, false,
                "Off: the game waits for each new shader to compile, a short stutter the first time an effect "
                "appears, and everything is drawn. On: no waiting, but what needs a shader still compiling is skipped "
@@ -815,7 +819,8 @@ static void perf_overlay_draw(ImGuiIO &io, float scale) {
     const ImVec4 gpu_c(0.55f, 0.83f, 0.31f, 1), cpu_c(0.18f, 0.59f, 0.80f, 1), ram_c(0.80f, 0.45f, 0.70f, 1),
                  fps_c(0.95f, 0.95f, 0.95f, 1);
     if (g_settings.perf_overlay == PERF_FPS) {
-        ImGui::TextColored(fps_c, "%.0f FPS  %.1f ms", s.fps, s.frame_ms_avg);
+        if (s.shown_fps > s.fps + 0.5f) ImGui::TextColored(fps_c, tr("%.0f FPS (%.0f with frame generation)  %.1f ms"), s.fps, s.shown_fps, s.frame_ms_avg);
+        else ImGui::TextColored(fps_c, "%.0f FPS  %.1f ms", s.fps, s.frame_ms_avg);
         ImGui::End();
         return;
     }
@@ -831,6 +836,10 @@ static void perf_overlay_draw(ImGuiIO &io, float scale) {
         perf_cell("%.1f GB", s.ram_used_mb / 1024); perf_cell("/ %.1f GB", s.ram_total_mb / 1024); perf_cell(tr("game %.1f GB"), s.ram_game_mb / 1024);
         ImGui::TableNextColumn(); ImGui::TextColored(fps_c, "FPS");
         perf_cell("%.0f", s.fps); perf_cell("%.1f ms", s.frame_ms_avg); perf_cell(tr("max %.1f ms"), s.frame_ms_max);
+        if (s.shown_fps > s.fps + 0.5f) {
+            ImGui::TableNextColumn(); ImGui::TextColored(fps_c, "FG");
+            perf_cell(tr("%.0f on screen"), s.shown_fps); ImGui::TableNextColumn(); ImGui::TableNextColumn();
+        }
         ImGui::EndTable();
     }
     float top = s.frame_ms_max > 50 ? s.frame_ms_max : 50;

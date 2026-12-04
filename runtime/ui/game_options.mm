@@ -369,6 +369,9 @@ void build_items(void) {
                        [](const Item &) { return g_settings.sharpening; },
                        [](const Item &, int x) { g_settings.sharpening = x; }, 0));
 #endif
+    v.push_back(toggle(P_VIDEO, "Frame generation", "A frame made between every two of the game's: about twice the FPS.",
+                       [](const Item &) { return (int)g_settings.frame_gen; },
+                       [](const Item &, int x) { g_settings.frame_gen = x; }, 0));
     v.push_back(toggle(P_VIDEO, "Asynchronous shaders", "On: no stutter, but some effects appear late.",
                        [](const Item &) { return (int)g_settings.async_shaders; },
                        [](const Item &, int x) { g_settings.async_shaders = x; }, 0));

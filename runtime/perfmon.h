@@ -13,6 +13,7 @@ extern "C" {
 typedef struct {
     // the game's frames (presents), over the last second
     float fps, frame_ms_avg, frame_ms_max;
+    float shown_fps;  // frames on screen per second: the game's plus the generated ones (Video > Frame generation)
     float frame_ms[PERF_HISTORY];  // oldest first
     // CPU: the whole machine and this process, percent of all logical cores
     char cpu_name[64];
@@ -26,6 +27,7 @@ typedef struct {
 } PerfStats;
 
 void perfmon_frame(void);                  // a game frame was presented (any thread)
+void perfmon_fg_frame(void);               // a generated frame was presented
 void perfmon_snapshot(PerfStats *out);     // the latest numbers (machine numbers refresh twice a second)
 void perfmon_set_gpu_hint(const char *n);  // the Vulkan device's name: which GPU to report
 
