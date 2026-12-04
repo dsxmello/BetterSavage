@@ -234,7 +234,11 @@ void rt_vfr_update(uint64_t vfr) {
         if (s > 0.25) s = 0.25;  // (a load or a pause in a debugger: not owed)
         double period = framepace_period_ns() / 1e9;
         int target = framepace_target();
-        if (target != last_target) smooth = period, last_step = 0;  // (a new pace: start from it)
+        // A new pace starts from it (no limit: from the frame just measured, its 1/300 s period is no estimate);
+        // back from a pause (last_target -1) the frames' own average from before it stays: starting from the period
+        // and growing 3% a frame took ~80 frames at 26 fps, seconds of slow motion after every menu.
+        if (target != last_target && (last_target != -1 || smooth <= 0)) smooth = target > 0 ? period : s;
+        if (target != last_target) last_step = 0;
         last_target = target;
         smooth += (s - smooth) * 0.05;
         real += s;
@@ -258,7 +262,7 @@ void rt_vfr_update(uint64_t vfr) {
     }
     // The interval switches some of the game's code between its 60 fps and 30 fps ways: only on a lasting change of
     // the frame rate (above ~43 fps: 1; below ~35: 2; below ~23: 3), never back and forth from one frame to the next.
-    slow += (ratio - slow) * 0.05;
+    if (!paused) slow += (ratio - slow) * 0.05;  // (the menus' fast frames would switch the game to its 60 fps ways)
     static uint32_t iv = 2;
     if (iv == 1 && slow > 0.85) iv = 2;
     else if (iv == 2 && slow < 0.7) iv = 1;
