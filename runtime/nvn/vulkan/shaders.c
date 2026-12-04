@@ -185,6 +185,14 @@ void vk_pack_prefetch_free(void) {
 #endif
 }
 
+// (spirv.c's src_hash: kept out of spirv.c, whose own hash is the SPIR-V cache's id)
+void vk_spirv_cache_name(const char *src, int stage, char *out, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull ^ (uint64_t)stage;
+    for (const char *p = vk_spirv_id(); *p; p++) { h ^= (uint8_t)*p; h *= 0x100000001B3ull; }
+    for (const char *p = src; *p; p++) { h ^= (uint8_t)*p; h *= 0x100000001B3ull; }
+    snprintf(out, n, "spirv/%s/%016llx.spz", vk_cache_dir_id(vk_spirv_id()), (unsigned long long)h);
+}
+
 void vk_xlate_cache_name(uint64_t id, char *out, size_t n) {
     snprintf(out, n, "xlate/%s/%016llx.xlz", vk_cache_dir_id(maxwell_translator_id()), (unsigned long long)id);
 }

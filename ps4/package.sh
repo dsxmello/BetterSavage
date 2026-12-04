@@ -27,6 +27,13 @@ cp "$SW_ROOT/docs/icon/icon_1024.png" "$stage/icon.png"
 #   SAVAGEWIND_CACHE_DIR=$SW_PS4_BUILD/pcache SAVAGEWIND_PRECOMPILE_NO_PIPELINES=1 build/savagewind extracted --precompile-shaders
 cache="${SW_PS4_CACHE:-$SW_PS4_BUILD/pcache}"
 if [ -d "$cache/xlate" ] && [ -d "$cache/spirv" ]; then
+    # (the cache must be of this build's shader ids, the Makefile's TRANSLATOR_ID / SPIRV_ID: else the console
+    # translates and compiles everything again, and the package's pipeline list is no use either)
+    ids="$(cat "$SW_ROOT/runtime/nvn/maxwell/translate.c" "$SW_ROOT/runtime/nvn/maxwell/shader.h" | sha256sum | cut -c1-16)/$(sha256sum < "$SW_ROOT/runtime/nvn/vulkan/spirv.c" | cut -c1-16)"
+    if [ "$(head -1 "$cache/precompiled.txt" 2>/dev/null)" != "$ids" ]; then
+        echo "shader cache $cache is not of this build ($ids): precompile it again (see above)" >&2
+        exit 1
+    fi
     mkdir -p "$stage/cache"
     python3 "$HERE/pack_cache.py" "$cache" "$stage/cache/shaders.pack"
     # SW_PS4_PSO_LIST=<a console's cache/vk_pipelines.list for this build>: pre-warmed on a first boot (exec.c pso_load)
