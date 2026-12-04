@@ -1214,7 +1214,6 @@ uint64_t renderer_present_count(void);
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 
 static uint64_t frames, total_frames, g_frame_counter;
-static uint64_t g_fg_frames;  // (frame generation) generated frames presented
 uint64_t renderer_present_count(void) { return total_frames; }
 uint64_t vk_frame_counter(void) { return g_frame_counter; }
 static float g_shot_crop[4] = {0, 0, 1, 1};
@@ -1329,7 +1328,6 @@ static void present_locked(NvnTexture *t) {
             vr_sync();
             menu_render((void *)vk_cmd(), g_vk.sc_extent.width, g_vk.sc_extent.height);
             vk_frame_end(NULL);
-            g_fg_frames++;
             extern void perfmon_fg_frame(void);
             perfmon_fg_frame();
         }

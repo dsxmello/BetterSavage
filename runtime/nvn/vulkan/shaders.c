@@ -38,6 +38,21 @@ void vk_cache_path(char *out, size_t n, const char *name) {
     snprintf(out, n, "%s/%s", vk_cache_dir(), name);
 }
 
+// A cache file to read: the cache folder's, else (PS4) the one shipped in the package (/app0/cache: the shaders
+// translated and compiled to SPIR-V on the PC, ps4/package.sh SW_PS4_CACHE; their ids are the same on both).
+FILE *vk_cache_read(const char *name) {
+    char path[512];
+    vk_cache_path(path, sizeof path, name);
+    FILE *f = fopen(path, "rb");
+#ifdef __ORBIS__
+    if (!f) {
+        snprintf(path, sizeof path, "/app0/cache/%s", name);
+        f = fopen(path, "rb");
+    }
+#endif
+    return f;
+}
+
 // ---- translated shaders (Maxwell -> GLSL): 1-4 ms each in the open world, on the GPU thread while compiles are
 // synchronous, and programs share their vertex and fragment shaders. Kept in memory by stage, binary and key, and on
 // disk as cache/xlate/<hash>.bin, so a shader seen in an earlier session costs a file read. The hash covers the bytes
@@ -67,9 +82,9 @@ static void xlate_path(char *path, size_t n, uint64_t h) {
 }
 
 static ShaderInfo *xlate_load(uint64_t h, const XlateHeader *want, int stage) {
-    char path[512];
-    xlate_path(path, sizeof path, h);
-    FILE *f = fopen(path, "rb");
+    char name[96];
+    snprintf(name, sizeof name, "xlate/%s/%016llx.xlz", vk_cache_dir_id(maxwell_translator_id()), (unsigned long long)h);
+    FILE *f = vk_cache_read(name);
     if (!f) return NULL;
     XlateHeader hd;
     ShaderInfo *si = NULL;

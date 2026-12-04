@@ -21,6 +21,16 @@ cp "$eboot" "$stage/"
 cp "$SW_ROOT/third_party/fonts/FiraSans/FiraSans-SemiBold.ttf" "$SW_ROOT/third_party/fonts/FiraSans/FiraSans-Medium.ttf" \
    "$SW_ROOT/third_party/fonts/FiraSans/OFL.txt" "$stage/"
 cp "$SW_ROOT/docs/icon/icon_1024.png" "$stage/icon.png"
+# SW_PS4_CACHE=<cache folder of a PC precompile> (default $SW_PS4_BUILD/pcache, when there): its translated shaders and
+# SPIR-V go in as /app0/cache, read when the console's own cache lacks one (runtime/nvn/vulkan/shaders.c
+# vk_cache_read): no shader is translated or compiled to SPIR-V on the console. Made with
+#   SAVAGEWIND_CACHE_DIR=$SW_PS4_BUILD/pcache SAVAGEWIND_PRECOMPILE_NO_PIPELINES=1 build/savagewind extracted --precompile-shaders
+cache="${SW_PS4_CACHE:-$SW_PS4_BUILD/pcache}"
+if [ -d "$cache/xlate" ] && [ -d "$cache/spirv" ]; then
+    mkdir -p "$stage/cache"
+    cp -r "$cache/xlate" "$cache/spirv" "$stage/cache/"
+    echo "shader cache: $(find "$stage/cache" -type f | wc -l) files from $cache"
+fi
 cc -O2 -I"$SW_ROOT/third_party/stb" "$HERE/make_icon.c" -o "$build/make_icon" -lm
 "$build/make_icon" "$SW_ROOT/docs/icon/icon_1024.png" "$stage/sce_sys/icon0.png"
 

@@ -43,9 +43,9 @@ static void spirv_path(char *path, size_t n, uint64_t h) {
 }
 
 static uint32_t *cache_load(uint64_t h, size_t *nwords) {
-    char path[512];
-    spirv_path(path, sizeof path, h);
-    FILE *f = fopen(path, "rb");
+    char name[96];
+    snprintf(name, sizeof name, "spirv/%s/%016llx.spz", vk_cache_dir_id(vk_spirv_id()), (unsigned long long)h);
+    FILE *f = vk_cache_read(name);
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
