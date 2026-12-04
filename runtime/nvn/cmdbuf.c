@@ -144,7 +144,7 @@ static Shadow *shadow_switch(Shadow *old, uint64_t used, bool recording, uint64_
                 g_caplive = g_caplive ? g_caplive * 2 : 1024;
                 g_live = realloc(g_live, g_caplive * sizeof *g_live);
             }
-            memmove(g_live + a + 1, g_live + end, (g_nlive - end) * sizeof *g_live);
+            if (end != a + 1) memmove(g_live + a + 1, g_live + end, (g_nlive - end) * sizeof *g_live);  // (else in place: the PS4's memmove copied it all)
             g_nlive += 1 - (end - a);
             sh = calloc(1, sizeof *sh);
             sh->lo = sh->hi = lo;
@@ -175,7 +175,7 @@ static void shadow_claim(Shadow *sh, uint64_t end) {
             int last = i + 1;
             while (last < g_nlive && g_live[last]->lo < end) last++;
             for (int k = i + 1; k < last; k++) shadow_kill(g_live[k]);
-            memmove(g_live + i + 1, g_live + last, (g_nlive - last) * sizeof *g_live);
+            if (last != i + 1) memmove(g_live + i + 1, g_live + last, (g_nlive - last) * sizeof *g_live);
             g_nlive -= last - (i + 1);
             sh->hi = end;
             sh->free_to = i + 1 < g_nlive && g_live[i + 1]->lo < sh->win ? g_live[i + 1]->lo : sh->win;
@@ -197,7 +197,7 @@ void cmdbuf_pool_gone(uint64_t lo, uint64_t hi) {
     int a = live_index(lo), end = a;
     while (end < g_nlive && g_live[end]->lo < hi) end++;
     for (int i = a; i < end; i++) shadow_kill(g_live[i]);
-    memmove(g_live + a, g_live + end, (g_nlive - end) * sizeof *g_live);
+    if (end != a) memmove(g_live + a, g_live + end, (g_nlive - end) * sizeof *g_live);
     g_nlive -= end - a;
     pthread_mutex_unlock(&g_shadow_lock);
 }

@@ -38,17 +38,56 @@ void vk_cache_path(char *out, size_t n, const char *name) {
     snprintf(out, n, "%s/%s", vk_cache_dir(), name);
 }
 
-// A cache file to read: the cache folder's, else (PS4) the one shipped in the package (/app0/cache: the shaders
-// translated and compiled to SPIR-V on the PC, ps4/package.sh SW_PS4_CACHE; their ids are the same on both).
+#ifdef __ORBIS__
+// (PS4) The package's shader cache: one file (/app0/cache/shaders.pack, ps4/pack_cache.py) of the translations and
+// SPIR-V made on the PC (their ids are the same on both) - 28,000 loose files in the package cost ~14 ms an open.
+// "SWPK0001", u32 count, u32 0, then count entries {u64 FNV-1a of the name, u64 offset, u32 size, u32 0} sorted by
+// hash, then the files.
+typedef struct { uint64_t h, off; uint32_t n, pad; } PackEnt;
+static pthread_mutex_t pack_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *pack_f;
+static PackEnt *pack_ent;
+static uint32_t pack_n;
+
+static FILE *pack_read(const char *name) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char *p = name; *p; p++) { h ^= (uint8_t)*p; h *= 0x100000001B3ull; }
+    pthread_mutex_lock(&pack_lock);
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        pack_f = fopen("/app0/cache/shaders.pack", "rb");
+        char magic[8];
+        uint32_t hd[2];
+        if (pack_f && fread(magic, 8, 1, pack_f) == 1 && !memcmp(magic, "SWPK0001", 8) && fread(hd, 8, 1, pack_f) == 1 &&
+            (pack_ent = malloc(sizeof *pack_ent * (hd[0] ? hd[0] : 1))) && fread(pack_ent, sizeof *pack_ent, hd[0], pack_f) == hd[0])
+            pack_n = hd[0];
+        LOG("[shader] package shader cache: %u files\n", pack_n);
+    }
+    uint32_t a = 0, b = pack_n;
+    while (a < b) { uint32_t m = (a + b) / 2; if (pack_ent[m].h < h) a = m + 1; else b = m; }
+    void *buf = NULL;
+    uint32_t n = 0;
+    if (a < pack_n && pack_ent[a].h == h && (buf = malloc(pack_ent[a].n ? pack_ent[a].n : 1))) {
+        n = pack_ent[a].n;
+        if (fseek(pack_f, (long)pack_ent[a].off, SEEK_SET) || fread(buf, 1, n, pack_f) != n) { free(buf); buf = NULL; }
+    }
+    pthread_mutex_unlock(&pack_lock);
+    if (!buf) return NULL;
+    FILE *m = fmemopen(NULL, n ? n : 1, "w+");  // (its own buffer, freed by fclose)
+    if (m && (fwrite(buf, 1, n, m) != n || fseek(m, 0, SEEK_SET))) { fclose(m); m = NULL; }
+    free(buf);
+    return m;
+}
+#endif
+
+// A cache file to read: the cache folder's, else (PS4) the package's (pack_read)
 FILE *vk_cache_read(const char *name) {
     char path[512];
     vk_cache_path(path, sizeof path, name);
     FILE *f = fopen(path, "rb");
 #ifdef __ORBIS__
-    if (!f) {
-        snprintf(path, sizeof path, "/app0/cache/%s", name);
-        f = fopen(path, "rb");
-    }
+    if (!f) f = pack_read(name);
 #endif
     return f;
 }
