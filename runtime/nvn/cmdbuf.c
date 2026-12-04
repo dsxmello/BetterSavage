@@ -43,8 +43,36 @@ typedef struct Shadow {
     uint64_t rec_bytes;  // (SAVAGEWIND_CMD_STATS) record bytes written, as of the last command buffer there
 } Shadow;
 
-static Shadow **g_live;  // shadows of guest memory, sorted by lo, never overlapping
-static int g_nlive, g_caplive;
+// The shadows of guest memory, sorted by lo, never overlapping: a gap buffer (LIVE(i): the i-th). The game records
+// into its command memory as a ring, so the edits come one after another at about the same place, and a plain
+// array's memmoves of all the shadows past it were 3.6 % of the PS4's game thread; the gap moves only as far as the
+// edit did.
+static Shadow **g_live;
+static int g_nlive, g_caplive, g_gap;  // g_gap: where the gap is (the shadows before it are at their index)
+#define LIVE(i) g_live[(i) < g_gap ? (i) : (i) + (g_caplive - g_nlive)]
+
+static void live_gap_to(int p) {  // (lock held)
+    int gl = g_caplive - g_nlive;
+    if (p < g_gap) memmove(g_live + p + gl, g_live + p, (size_t)(g_gap - p) * sizeof *g_live);
+    else if (p > g_gap) memmove(g_live + g_gap, g_live + g_gap + gl, (size_t)(p - g_gap) * sizeof *g_live);
+    g_gap = p;
+}
+
+// (lock held) The shadows [a, end) out of the list, and `ins` (NULL: none) in their place
+static void live_splice(int a, int end, Shadow *ins) {
+    live_gap_to(end);
+    g_gap = a;
+    g_nlive -= end - a;
+    if (!ins) return;
+    if (g_nlive == g_caplive) {  // (no gap left: the shadows after it go to the end of a larger array)
+        int cap = g_caplive ? g_caplive * 2 : 1024, tail = g_nlive - g_gap;
+        g_live = realloc(g_live, (size_t)cap * sizeof *g_live);
+        memmove(g_live + cap - tail, g_live + g_caplive - tail, (size_t)tail * sizeof *g_live);
+        g_caplive = cap;
+    }
+    g_live[g_gap++] = ins;
+    g_nlive++;
+}
 static HBlock *g_free;   // blocks ready for reuse
 static int g_nfree, g_capfree;
 static uint64_t g_free_bytes;
@@ -75,8 +103,8 @@ static HBlock block_get(uint64_t want) {  // (lock held) a free block that fits 
     if (stats && now >= stats_at) {  // (test) what the command records hold, every 600 frames
         uint64_t live = 0, used = 0;
         for (int i = 0; i < g_nlive; i++) {
-            used += g_live[i]->rec_bytes;
-            for (int j = 0; j < g_live[i]->nblocks; j++) live += g_live[i]->blocks[j].size;
+            used += LIVE(i)->rec_bytes;
+            for (int j = 0; j < LIVE(i)->nblocks; j++) live += LIVE(i)->blocks[j].size;
         }
         LOG("[cmdbuf] frame %llu: %d lists' shadows, %llu MB of records (%llu MB written); %d free blocks, %llu MB\n",
             (unsigned long long)now, g_nlive, (unsigned long long)(live >> 20), (unsigned long long)(used >> 20), g_nfree,
@@ -118,7 +146,7 @@ static int live_index(uint64_t lo) {  // (lock held) the first live shadow not w
     int a = 0, b = g_nlive;
     while (a < b) {
         int m = (a + b) / 2;
-        if (g_live[m]->hi <= lo && g_live[m]->lo < lo) a = m + 1; else b = m;
+        if (LIVE(m)->hi <= lo && LIVE(m)->lo < lo) a = m + 1; else b = m;
     }
     return a;
 }
@@ -134,24 +162,18 @@ static Shadow *shadow_switch(Shadow *old, uint64_t used, bool recording, uint64_
     Shadow *sh = NULL;
     if (lo < hi) {
         int a = live_index(lo);
-        Shadow *same = a < g_nlive && g_live[a]->lo == lo && g_live[a]->win == hi ? g_live[a] : NULL;
+        Shadow *same = a < g_nlive && LIVE(a)->lo == lo && LIVE(a)->win == hi ? LIVE(a) : NULL;
         if (same && (same->users == (same == old)) && !(recording && same == old)) sh = same;
         else {
             int end = a;
-            while (end < g_nlive && g_live[end]->lo <= lo) end++;
-            for (int i = a; i < end; i++) shadow_kill(g_live[i]);
-            if (g_nlive - (end - a) + 1 > g_caplive) {
-                g_caplive = g_caplive ? g_caplive * 2 : 1024;
-                g_live = realloc(g_live, g_caplive * sizeof *g_live);
-            }
-            if (end != a + 1) memmove(g_live + a + 1, g_live + end, (g_nlive - end) * sizeof *g_live);  // (else in place: the PS4's memmove copied it all)
-            g_nlive += 1 - (end - a);
+            while (end < g_nlive && LIVE(end)->lo <= lo) end++;
+            for (int i = a; i < end; i++) shadow_kill(LIVE(i));
             sh = calloc(1, sizeof *sh);
             sh->lo = sh->hi = lo;
             sh->win = hi;
-            sh->free_to = a + 1 < g_nlive && g_live[a + 1]->lo < hi ? g_live[a + 1]->lo : hi;
-            g_live[a] = sh;
-            if (a > 0 && g_live[a - 1]->free_to > lo) g_live[a - 1]->free_to = lo;
+            live_splice(a, end, sh);
+            sh->free_to = a + 1 < g_nlive && LIVE(a + 1)->lo < hi ? LIVE(a + 1)->lo : hi;
+            if (a > 0 && LIVE(a - 1)->free_to > lo) LIVE(a - 1)->free_to = lo;
         }
     } else {
         sh = calloc(1, sizeof *sh);
@@ -170,15 +192,14 @@ static void shadow_claim(Shadow *sh, uint64_t end) {
     pthread_mutex_lock(&g_shadow_lock);
     if (!sh->dead) {
         int i = live_index(sh->lo);
-        while (i < g_nlive && g_live[i] != sh) i++;
+        while (i < g_nlive && LIVE(i) != sh) i++;
         if (i < g_nlive) {
             int last = i + 1;
-            while (last < g_nlive && g_live[last]->lo < end) last++;
-            for (int k = i + 1; k < last; k++) shadow_kill(g_live[k]);
-            if (last != i + 1) memmove(g_live + i + 1, g_live + last, (g_nlive - last) * sizeof *g_live);
-            g_nlive -= last - (i + 1);
+            while (last < g_nlive && LIVE(last)->lo < end) last++;
+            for (int k = i + 1; k < last; k++) shadow_kill(LIVE(k));
+            if (last != i + 1) live_splice(i + 1, last, NULL);
             sh->hi = end;
-            sh->free_to = i + 1 < g_nlive && g_live[i + 1]->lo < sh->win ? g_live[i + 1]->lo : sh->win;
+            sh->free_to = i + 1 < g_nlive && LIVE(i + 1)->lo < sh->win ? LIVE(i + 1)->lo : sh->win;
         }
     }
     pthread_mutex_unlock(&g_shadow_lock);
@@ -195,10 +216,9 @@ static void shadow_leave(Shadow *sh, uint64_t used) {  // (a command buffer is f
 void cmdbuf_pool_gone(uint64_t lo, uint64_t hi) {
     pthread_mutex_lock(&g_shadow_lock);
     int a = live_index(lo), end = a;
-    while (end < g_nlive && g_live[end]->lo < hi) end++;
-    for (int i = a; i < end; i++) shadow_kill(g_live[i]);
-    if (end != a) memmove(g_live + a, g_live + end, (g_nlive - end) * sizeof *g_live);
-    g_nlive -= end - a;
+    while (end < g_nlive && LIVE(end)->lo < hi) end++;
+    for (int i = a; i < end; i++) shadow_kill(LIVE(i));
+    if (end != a) live_splice(a, end, NULL);
     pthread_mutex_unlock(&g_shadow_lock);
 }
 
@@ -225,11 +245,12 @@ static HBlock shadow_block(Shadow *sh, int i, uint64_t want) {
 RT_ON_RESET(cmdbuf_shadow_reset) {  // (reboot: every list is dead; command buffers were guest objects)
     pthread_mutex_lock(&g_shadow_lock);
     for (int i = 0; i < g_nlive; i++) {
-        for (int k = 0; k < g_live[i]->nblocks; k++) free(g_live[i]->blocks[k].mem);
-        free(g_live[i]->blocks);
-        free(g_live[i]);
+        for (int k = 0; k < LIVE(i)->nblocks; k++) free(LIVE(i)->blocks[k].mem);
+        free(LIVE(i)->blocks);
+        free(LIVE(i));
     }
     g_nlive = 0;
+    g_gap = 0;
     for (int i = 0; i < g_ngrave; i++) free(g_grave[i].mem);
     g_ngrave = 0;
     pthread_mutex_unlock(&g_shadow_lock);

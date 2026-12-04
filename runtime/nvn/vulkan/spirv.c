@@ -42,6 +42,10 @@ static void spirv_path(char *path, size_t n, uint64_t h) {
     vk_cache_path(path, n, name);
 }
 
+void vk_spirv_cache_name(const char *src, int stage, char *out, size_t n) {
+    snprintf(out, n, "spirv/%s/%016llx.spz", vk_cache_dir_id(vk_spirv_id()), (unsigned long long)src_hash(src, stage));
+}
+
 static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     char name[96];
     snprintf(name, sizeof name, "spirv/%s/%016llx.spz", vk_cache_dir_id(vk_spirv_id()), (unsigned long long)h);

@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <SDL3/SDL_timer.h>
 
 #include "../shader_archive.h"
 #include "shaders.h"
@@ -49,10 +50,24 @@ static FILE *pack_f;
 static PackEnt *pack_ent;
 static uint32_t pack_n;
 
-static FILE *pack_read(const char *name) {
+// Files read ahead (vk_pack_prefetch): by name hash, until vk_pack_prefetch_free
+typedef struct { uint64_t h; void *buf; uint32_t n; } PackPre;
+static PackPre *pack_pre;
+static uint32_t pack_pre_cap;
+
+static uint64_t pack_hash(const char *name) {
     uint64_t h = 0xcbf29ce484222325ull;
     for (const char *p = name; *p; p++) { h ^= (uint8_t)*p; h *= 0x100000001B3ull; }
-    pthread_mutex_lock(&pack_lock);
+    return h ? h : 1;  // (0 marks a free slot; the packer's hashes of real names are never 0)
+}
+
+static FILE *mem_file(const void *buf, uint32_t n) {
+    FILE *m = fmemopen(NULL, n ? n : 1, "w+");  // (its own buffer, freed by fclose)
+    if (m && (fwrite(buf, 1, n, m) != n || fseek(m, 0, SEEK_SET))) { fclose(m); m = NULL; }
+    return m;
+}
+
+static void pack_open(void) {  // (pack_lock held)
     static bool tried;
     if (!tried) {
         tried = true;
@@ -64,6 +79,26 @@ static FILE *pack_read(const char *name) {
             pack_n = hd[0];
         LOG("[shader] package shader cache: %u files\n", pack_n);
     }
+}
+
+static int pack_find(uint64_t h) {  // (pack_lock held) the entry, or -1
+    uint32_t a = 0, b = pack_n;
+    while (a < b) { uint32_t m = (a + b) / 2; if (pack_ent[m].h < h) a = m + 1; else b = m; }
+    return a < pack_n && pack_ent[a].h == h ? (int)a : -1;
+}
+
+static FILE *pack_read(const char *name) {
+    uint64_t h = pack_hash(name);
+    pthread_mutex_lock(&pack_lock);
+    pack_open();
+    if (pack_pre_cap) {
+        for (uint32_t i = (uint32_t)h & (pack_pre_cap - 1); pack_pre[i].h; i = (i + 1) & (pack_pre_cap - 1))
+            if (pack_pre[i].h == h) {
+                FILE *m = mem_file(pack_pre[i].buf, pack_pre[i].n);
+                pthread_mutex_unlock(&pack_lock);
+                return m;
+            }
+    }
     uint32_t a = 0, b = pack_n;
     while (a < b) { uint32_t m = (a + b) / 2; if (pack_ent[m].h < h) a = m + 1; else b = m; }
     void *buf = NULL;
@@ -74,12 +109,85 @@ static FILE *pack_read(const char *name) {
     }
     pthread_mutex_unlock(&pack_lock);
     if (!buf) return NULL;
-    FILE *m = fmemopen(NULL, n ? n : 1, "w+");  // (its own buffer, freed by fclose)
-    if (m && (fwrite(buf, 1, n, m) != n || fseek(m, 0, SEEK_SET))) { fclose(m); m = NULL; }
+    FILE *m = mem_file(buf, n);
     free(buf);
     return m;
 }
+
+static int off_cmp(const void *a, const void *b) {
+    uint64_t x = (*(const PackEnt *const *)a)->off, y = (*(const PackEnt *const *)b)->off;
+    return x < y ? -1 : x > y;
+}
 #endif
+
+// (PS4) These package cache files read now, in the order they lie in the file: the pipeline pre-warm's thousands of
+// reads one by one, in hash order, were a disk seek each (29 s on the console's hard disk). Elsewhere nothing.
+void vk_pack_prefetch(char (*names)[96], int n) {
+#ifdef __ORBIS__
+    uint64_t t0 = SDL_GetTicksNS();
+    pthread_mutex_lock(&pack_lock);
+    pack_open();
+    PackEnt **want = malloc(sizeof *want * (size_t)(n ? n : 1));
+    int nw = 0;
+    for (int i = 0; i < n; i++) {
+        char path[512];
+        vk_cache_path(path, sizeof path, names[i]);
+        if (!access(path, R_OK)) continue;  // (the console's own cache has it: read from there)
+        int k = pack_find(pack_hash(names[i]));
+        if (k >= 0) want[nw++] = &pack_ent[k];
+    }
+    qsort(want, (size_t)nw, sizeof *want, off_cmp);
+    uint32_t cap = pack_pre_cap ? pack_pre_cap : 1024;
+    while (cap < 2u * (uint32_t)nw + 2u * (pack_pre_cap / 2)) cap *= 2;
+    if (cap != pack_pre_cap) {
+        PackPre *t = calloc(cap, sizeof *t);
+        for (uint32_t i = 0; i < pack_pre_cap; i++)
+            if (pack_pre[i].h) {
+                uint32_t j = (uint32_t)pack_pre[i].h & (cap - 1);
+                while (t[j].h) j = (j + 1) & (cap - 1);
+                t[j] = pack_pre[i];
+            }
+        free(pack_pre);
+        pack_pre = t;
+        pack_pre_cap = cap;
+    }
+    uint64_t bytes = 0;
+    int got = 0;
+    for (int i = 0; i < nw; i++) {
+        uint32_t j = (uint32_t)want[i]->h & (pack_pre_cap - 1);
+        while (pack_pre[j].h && pack_pre[j].h != want[i]->h) j = (j + 1) & (pack_pre_cap - 1);
+        if (pack_pre[j].h) continue;  // (twice in the list)
+        void *buf = malloc(want[i]->n ? want[i]->n : 1);
+        if (!buf || fseek(pack_f, (long)want[i]->off, SEEK_SET) || fread(buf, 1, want[i]->n, pack_f) != want[i]->n) {
+            free(buf);
+            continue;
+        }
+        pack_pre[j] = (PackPre){want[i]->h, buf, want[i]->n};
+        bytes += want[i]->n;
+        got++;
+    }
+    pthread_mutex_unlock(&pack_lock);
+    free(want);
+    LOG("[shader] package cache: %d files read ahead (%.1f MB) in %.0f ms\n", got, bytes / 1048576.0, (SDL_GetTicksNS() - t0) / 1e6);
+#else
+    (void)names, (void)n;
+#endif
+}
+
+void vk_pack_prefetch_free(void) {
+#ifdef __ORBIS__
+    pthread_mutex_lock(&pack_lock);
+    for (uint32_t i = 0; i < pack_pre_cap; i++) free(pack_pre[i].buf);
+    free(pack_pre);
+    pack_pre = NULL;
+    pack_pre_cap = 0;
+    pthread_mutex_unlock(&pack_lock);
+#endif
+}
+
+void vk_xlate_cache_name(uint64_t id, char *out, size_t n) {
+    snprintf(out, n, "xlate/%s/%016llx.xlz", vk_cache_dir_id(maxwell_translator_id()), (unsigned long long)id);
+}
 
 // A cache file to read: the cache folder's, else (PS4) the package's (pack_read)
 FILE *vk_cache_read(const char *name) {
@@ -122,7 +230,7 @@ static void xlate_path(char *path, size_t n, uint64_t h) {
 
 static ShaderInfo *xlate_load(uint64_t h, const XlateHeader *want, int stage) {
     char name[96];
-    snprintf(name, sizeof name, "xlate/%s/%016llx.xlz", vk_cache_dir_id(maxwell_translator_id()), (unsigned long long)h);
+    vk_xlate_cache_name(h, name, sizeof name);
     FILE *f = vk_cache_read(name);
     if (!f) return NULL;
     XlateHeader hd;

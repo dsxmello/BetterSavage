@@ -4170,6 +4170,7 @@ static void *pso_worker(void *arg) {
             atomic_load(&pso_found), atomic_load(&pso_skipped), atomic_load(&pso_cache_hits), atomic_load(&pso_cache_misses));
         LOG("[pso] pre-warm thread time: translations %.0f ms, programs %.0f ms, pipelines %.0f ms\n",
             atomic_load(&pso_ns_load) / 1e6, atomic_load(&pso_ns_prog) / 1e6, atomic_load(&pso_ns_pipe) / 1e6);
+        vk_pack_prefetch_free();
         atomic_store(&pso_running, false);
     }
     return NULL;
@@ -4325,6 +4326,28 @@ bool vk_pso_warm(const ShaderInfo *vi, const ShaderInfo *fi, const uint8_t attr_
     return ok;
 }
 
+// (PS4) What the pre-warm reads from the package's shader cache, read first in file order (shaders.c
+// vk_pack_prefetch): the translations, then - from them - their SPIR-V. Kept until the pre-warm is done.
+static void pso_prefetch(void) {
+#ifdef __ORBIS__
+    char (*names)[96] = malloc(sizeof *names * (size_t)(2 * pso_nrecs + 1));
+    int n = 0;
+    for (int i = 0; i < pso_nrecs; i++)
+        for (int k = 0; k < (pso_recs[i].kind == 1 ? 2 : 1); k++)
+            if (pso_recs[i].id[k]) vk_xlate_cache_name(pso_recs[i].id[k], names[n++], sizeof names[0]);
+    vk_pack_prefetch(names, n);
+    n = 0;
+    for (int i = 0; i < pso_nrecs; i++)
+        for (int k = 0; k < (pso_recs[i].kind == 1 ? 2 : 1); k++) {
+            int stage = pso_recs[i].kind == 1 ? (k ? STAGE_FRAGMENT : STAGE_VERTEX) : STAGE_COMPUTE;
+            ShaderInfo *si = vk_translate_load_id(pso_recs[i].id[k], stage);
+            if (si && si->msl) vk_spirv_cache_name(si->msl, stage, names[n++], sizeof names[0]);
+        }
+    vk_pack_prefetch(names, n);
+    free(names);
+#endif
+}
+
 static void pso_init(void) {
     vk_cache_cleanup();
     pso_load();
@@ -4339,6 +4362,7 @@ static void pso_init(void) {
     if (n < 2) n = 2;
     if (n > 16) n = 16;
     pso_t0 = SDL_GetTicksNS();
+    pso_prefetch();
     atomic_store(&pso_workers, n);
     atomic_store(&pso_running, true);
     LOG("[pso] pre-warm: %d pipelines on %d threads\n", pso_nrecs, n);

@@ -45,7 +45,11 @@ const char *vk_cache_dir(void);
 const char *vk_cache_dir_id(const char *id);  // a folder name for a translator / SPIR-V id
 void vk_cache_cleanup(void);                  // other builds' translations and SPIR-V removed (in the background)
 void vk_cache_path(char *out, size_t n, const char *name);
-FILE *vk_cache_read(const char *name);  // the cache folder's file, else (PS4) the package's /app0/cache
+FILE *vk_cache_read(const char *name);
+void vk_pack_prefetch(char (*names)[96], int n);  // (PS4) package cache files read ahead, in file order
+void vk_pack_prefetch_free(void);
+void vk_xlate_cache_name(uint64_t id, char *out, size_t n);       // a translation's cache file name
+void vk_spirv_cache_name(const char *src, int stage, char *out, size_t n);  // its SPIR-V's  // the cache folder's file, else (PS4) the package's /app0/cache
 // What caches of translated shaders are valid for: the translator's id and the GLSL -> SPIR-V step's (spirv.c).
 const char *vk_shader_version(void);
 const char *vk_spirv_id(void);
