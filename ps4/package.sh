@@ -26,6 +26,6 @@ cc -O2 -I"$SW_ROOT/third_party/stb" "$HERE/make_icon.c" -o "$build/make_icon" -l
 
 # Plain identity (CATEGORY gd): the process gets its own VideoOut and 4.5 GiB of direct memory (RADV on GNM).
 pkg="$(SFO_STYLE=plain NO_PIGLET_MODULES=1 "$PS4_VK_ROOT/tools/make-pkg.sh" "$stage" "${TITLE_ID:-SVWD00001}" \
-    "Savage Wind" "$VERSION" SAVAGEWIND "$SW_PS4_BUILD/out" | tail -1)"
+    "BetterSavage" "$VERSION" SAVAGEWIND "$SW_PS4_BUILD/out" | tail -1)"
 echo "$pkg"
 sha256sum "$pkg"
