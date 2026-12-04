@@ -29,6 +29,8 @@ cache="${SW_PS4_CACHE:-$SW_PS4_BUILD/pcache}"
 if [ -d "$cache/xlate" ] && [ -d "$cache/spirv" ]; then
     mkdir -p "$stage/cache"
     cp -r "$cache/xlate" "$cache/spirv" "$stage/cache/"
+    # SW_PS4_PSO_LIST=<a console's cache/vk_pipelines.list for this build>: pre-warmed on a first boot (exec.c pso_load)
+    [ -n "${SW_PS4_PSO_LIST:-}" ] && cp "$SW_PS4_PSO_LIST" "$stage/cache/vk_pipelines.list"
     echo "shader cache: $(find "$stage/cache" -type f | wc -l) files from $cache"
 fi
 cc -O2 -I"$SW_ROOT/third_party/stb" "$HERE/make_icon.c" -o "$build/make_icon" -lm

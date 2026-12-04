@@ -4034,12 +4034,38 @@ void vk_pso_flush(void) {
     pthread_mutex_unlock(&pso_lock);
 }
 
+#ifdef __ORBIS__
+// (PS4) No list for this build yet: the package's (ps4/package.sh: the list of a console that played this build), so
+// the first boot pre-warms what that one met instead of compiling it while playing.
+static bool pso_header_ok(const char *path, const PsoHeader *want) {
+    FILE *f = fopen(path, "rb");
+    PsoHeader h;
+    bool ok = f && fread(&h, sizeof h, 1, f) == 1 && !memcmp(&h, want, sizeof h);
+    if (f) fclose(f);
+    return ok;
+}
+static void pso_seed_from_package(const char *path, const PsoHeader *want) {
+    const char *pkg = "/app0/cache/vk_pipelines.list";
+    if (pso_header_ok(path, want) || !pso_header_ok(pkg, want)) return;
+    FILE *in = fopen(pkg, "rb"), *out = in ? fopen(path, "wb") : NULL;
+    char buf[65536];
+    size_t n;
+    while (out && (n = fread(buf, 1, sizeof buf, in)) > 0) fwrite(buf, 1, n, out);
+    if (in) fclose(in);
+    if (out) fclose(out);
+    LOG("[pso] pipeline list: the package's\n");
+}
+#endif
+
 static void pso_load(void) {
     PsoHeader want;
     pso_header(&want);
     pso_seed = hash_words(0xcbf29ce484222325ull, &want, sizeof want);
     char path[512];
     vk_cache_path(path, sizeof path, "vk_pipelines.list");
+#ifdef __ORBIS__
+    pso_seed_from_package(path, &want);
+#endif
     FILE *f = fopen(path, "rb");
     const char *why = f ? NULL : "no file yet";
     int bad = 0, dup = 0;
