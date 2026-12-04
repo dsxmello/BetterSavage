@@ -951,8 +951,8 @@ static const char *builtin_src(const char *name, int *stage) {
                "}\n";
     }
     // fg_warp: the frame halfway. Binding 0 the previous game image, 1 this one, 2 the fine field (vectors in 1/4
-    // texels). a.xy = 1 / image size, a.z = 4 (field texels -> image texels), b.xy = 1 / (32 x the field's size): a
-    // field texel covers 32x32 image texels. Of the vectors of the four nearest blocks and none, the one whose two
+    // texels). a.xy = 1 / image size, a.z = field texels -> image texels (4; 8: the coarse field), a.w = 1: this image's side only (Sharp), b.xy =
+    // 1 / (block x the field's size), b.z = 1 / block: a field texel covers 32x32 image texels (64x64 coarse). Of the vectors of the four nearest blocks and none, the one whose two
     // ends agree best; where none agrees (something uncovered or hidden), this image's side.
     if (!strcmp(name, "fg_warp.frag")) {
         *stage = STAGE_FRAGMENT;
@@ -965,7 +965,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
                "void main() {\n"
                "  vec2 p = gl_FragCoord.xy;\n"
-               "  vec2 fp = p / 32.0 - 0.5;\n"
+               "  vec2 fp = p * pc.b.z - 0.5;\n"
                "  ivec2 f0 = ivec2(floor(fp)), fs = textureSize(field, 0);\n"
                "  vec2 cand[5];\n"
                "  cand[0] = vec2(0.0);\n"
@@ -981,7 +981,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "    float e = abs(lum(cp) - lum(cc)) + (k == 5 ? 0.0 : 0.01);\n"
                "    if (e < be) { be = e; bp = cp; bc = cc; }\n"
                "  }\n"
-               "  float w = smoothstep(0.04, 0.2, be);\n"
+               "  float w = pc.a.w > 0.5 ? 1.0 : smoothstep(0.04, 0.2, be);\n"
                "  o = vec4(mix(0.5 * (bp + bc), bc, w), 1.0);\n"
                "}\n";
     }

@@ -136,6 +136,7 @@ const char16_t GREY = 3;    // (the game's message colour for greyed values)
 const char *const k_modes[] = {"Ultra Quality", "Quality", "Balanced", "Performance"};
 const char *const k_aa[] = {"Off", "SMAA"};
 const char *const k_aniso[] = {"Off", "2x", "4x", "8x", "16x"};  // (settings anisotropy 0..4)
+const char *const k_fg[] = {"Off", "Quality", "Fast", "Sharp"};  // (FG_*)
 const char *const k_shadow[] = {"Console (896)", "High (2048)", "Ultra (4096)", "Extreme (8192)"};  // (SHADOW_*)
 const char *const k_icons[] = {"Automatic", "Keyboard", "Xbox", "PlayStation", "Nintendo"};  // (ICONS_*)
 constexpr int k_fps[] = FPS_CHOICES;  // frame rate (0: Off, no limit)
@@ -369,8 +370,9 @@ void build_items(void) {
                        [](const Item &) { return g_settings.sharpening; },
                        [](const Item &, int x) { g_settings.sharpening = x; }, 0));
 #endif
-    v.push_back(toggle(P_VIDEO, "Frame generation", "A frame made between every two of the game's: about twice the FPS.",
-                       [](const Item &) { return (int)g_settings.frame_gen; },
+    v.push_back(choice(P_VIDEO, "Frame generation", "A frame made between every two of the game's: about twice the FPS. Fast costs the least, Sharp blurs the least.",
+                       [](const Item &) { return (int)FG_COUNT; }, [](const Item &, int x) { return tr(k_fg[x]); },
+                       [](const Item &) { return g_settings.frame_gen; },
                        [](const Item &, int x) { g_settings.frame_gen = x; }, 0));
     v.push_back(toggle(P_VIDEO, "Asynchronous shaders", "On: no stutter, but some effects appear late.",
                        [](const Item &) { return (int)g_settings.async_shaders; },

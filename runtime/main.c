@@ -293,6 +293,37 @@ static int precompile_shaders(const char *root) {
 }
 #endif
 
+#ifdef __ORBIS__
+// The PS4 has no start screen: on the first boot (and after an update of the driver or the shader translator) every
+// shader's pipeline libraries are compiled before the game starts, with a bar - the translations and SPIR-V come with
+// the package (/app0/cache), so this is the driver's compile only. Settings: precompile_shaders = 0 skips it.
+static ShaderPrecompile g_ps4_pc;
+static void *ps4_precompile_thread(void *image) {
+    shader_precompile_run(&g_ps4_pc, image);
+    return NULL;
+}
+static void ps4_precompile(const char *root) {
+    extern void ui_window_init(void);
+    extern void vk_progress_frame(float done);
+    ui_window_init();  // (loads the settings too)
+    setenv("SAVAGEWIND_PRECOMPILE_MEM_MB", "1536", 0);  // (the compiles' memory budget: precompile.c; the PS4 has ~4.5 GB)
+    if (!g_settings.precompile_shaders || shader_precompile_status(NULL, NULL, 0) == 1) return;
+    static char image[1100];
+    snprintf(image, sizeof image, "%s/romfs.bin", root);
+    pthread_t t;
+    pthread_create(&t, NULL, ps4_precompile_thread, image);
+    while (atomic_load(&g_ps4_pc.state) < SP_DONE) {
+        vk_progress_frame(shader_precompile_progress(&g_ps4_pc));
+        SDL_Delay(100);
+    }
+    pthread_join(t, NULL);
+    ShaderPrecompile *p = &g_ps4_pc;
+    LOG("[precompile] %s: %d shaders, %d translations (%d made, %d cached, %d failed), %d pipelines in %.1f s %s\n",
+        p->state == SP_DONE ? "done" : "stopped", p->shaders, p->keys, p->made, p->cached, p->failed, p->pipelines,
+        p->seconds, p->why);
+}
+#endif
+
 static int build_romfs_image(const char *root) {
     char dir[1100], out[1100], why[256] = "";
     snprintf(dir, sizeof dir, "%s/romfs", root);
@@ -359,6 +390,9 @@ int main(int argc, char **argv) {
     if (test_mode || getenv("SAVAGEWIND_LAUNCHER_SHOT") || getenv("SAVAGEWIND_LAUNCHER_EXTRACT") ||
         getenv("SAVAGEWIND_LAUNCHER_SETUP") || getenv("SAVAGEWIND_LAUNCHER_DELETE"))
         mode = test_mode && !strcmp(test_mode, "setup") ? LAUNCHER_SETUP : LAUNCHER_CONFIG;
+#ifdef __ORBIS__
+    ps4_precompile(root);
+#endif
     for (;;) {
         if (mode != LAUNCHER_NONE) launcher_run(root, mode);
         boot(root);

@@ -792,7 +792,7 @@ static void create_swapchain(void) {
     // (frame generation: two presents a game frame; with three images the second's acquire waited for a refresh on
     // the translating thread, -10% on the PS4)
     uint32_t count = caps.minImageCount + 1 + (g_settings.frame_gen ? 2 : 0);
-    sc_fg = g_settings.frame_gen;
+    sc_fg = g_settings.frame_gen != FG_OFF;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     VkSwapchainKHR old = g_vk.swapchain;
@@ -1093,7 +1093,7 @@ bool vk_frame_begin(const float clear[4]) {
     vk_present_idle();  // (the swapchain is externally synchronized: no acquire while the present thread presents)
     g_present_split[4] += SDL_GetTicksNS() - tp;
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height ||
-        atomic_exchange(&pres_stale, 0) || g_vk.sc_mode != wanted_present_mode() || sc_fg != g_settings.frame_gen)
+        atomic_exchange(&pres_stale, 0) || g_vk.sc_mode != wanted_present_mode() || sc_fg != (g_settings.frame_gen != FG_OFF))
         recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
@@ -1261,6 +1261,8 @@ static void present_progress(float done) {
     vk_frame_end(save ? "build/pso_wait.png" : NULL);
 }
 
+void vk_progress_frame(float done) { present_progress(done); }  // (main.c: the PS4's first-boot precompilation)
+
 static uint64_t pso_wait(void) {  // ns waited
     if (!vk_pso_wait_needed()) return 0;
     uint64_t t0 = SDL_GetTicksNS();
@@ -1315,7 +1317,8 @@ static void present_locked(NvnTexture *t) {
         extern void vk_fg_reset(void);
         extern bool menu_is_open(void);
         TexBackend *gen = NULL;
-        if (g_settings.frame_gen && !menu_is_open()) gen = vk_fg_generate(b);
+        extern bool framepace_paused(void), framepace_title_ui(void);
+        if (g_settings.frame_gen && !menu_is_open() && !framepace_paused() && !framepace_title_ui()) gen = vk_fg_generate(b);
         else vk_fg_reset();
         static long fg_shot = -1;  // (test) SAVAGEWIND_FG_SHOT=<frame>: that generated frame -> build/frames/fg_N.png
         if (fg_shot < 0) fg_shot = getenv("SAVAGEWIND_FG_SHOT") ? atol(getenv("SAVAGEWIND_FG_SHOT")) : 0;

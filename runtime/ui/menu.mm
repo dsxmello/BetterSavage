@@ -672,10 +672,14 @@ static void tab_display(void) {
                    "AMD FSR 1.", false);
     }
 #endif
-    opt_toggle("Frame generation", &g_settings.frame_gen, false,
-               "A frame made on the GPU between every two of the game's, from the motion between them: about twice "
-               "the frames on screen, a little more delay, and some smearing at the edges of moving things and over "
-               "the HUD. VSync stays on while it is.");
+    {
+        static const char *const fg[] = {"Off", "Quality", "Fast", "Sharp"};
+        opt_choice("Frame generation", &g_settings.frame_gen, fg, FG_COUNT, FG_OFF,
+                   "A frame made on the GPU between every two of the game's, from the motion between them: about twice "
+                   "the frames on screen, a little more delay, and some smearing at the edges of moving things. Quality: "
+                   "the finest motion. Fast: coarser motion, about half the GPU time. Sharp: no blending of the two "
+                   "images, less blur, more breakup. Off in the game's menus and map. VSync stays on while it is.", false);
+    }
     opt_toggle("Asynchronous shaders", &g_settings.async_shaders, false,
                "Off: the game waits for each new shader to compile, a short stutter the first time an effect "
                "appears, and everything is drawn. On: no waiting, but what needs a shader still compiling is skipped "

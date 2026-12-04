@@ -5909,11 +5909,18 @@ TexBackend *vk_fg_generate(TexBackend *cur) {
         float pk[8] = {2 * R + 1};
         VkImageView pi[3] = {post_view(rows)};
         post_pass(cb, "fg_pick.frag", pi, 1, fc, pk, false);
-        float pc4[8] = {(float)w4, (float)h4, 2, 2, 1};
-        VkImageView ri[3] = {post_view(l4), post_view(l4p), post_view(fc)};
-        post_pass(cb, "fg_flow.frag", ri, 3, fine, pc4, false);
-        float pw[8] = {1.0f / w, 1.0f / h, 4, 0, 1.0f / (32.0f * bw4), 1.0f / (32.0f * bh4)};
-        VkImageView wi[3] = {post_view(hist), cv, post_view(fine)};
+        // presets: Fast warps with the coarse field (64-texel blocks, no refine); Sharp takes one image's side only
+        bool fast = g_settings.frame_gen == FG_FAST;
+        if (!fast) {
+            float pc4[8] = {(float)w4, (float)h4, 2, 2, 1};
+            VkImageView ri[3] = {post_view(l4), post_view(l4p), post_view(fc)};
+            post_pass(cb, "fg_flow.frag", ri, 3, fine, pc4, false);
+        }
+        TexBackend *field = fast ? fc : fine;
+        float blk = fast ? 64.0f : 32.0f;
+        float pw[8] = {1.0f / w, 1.0f / h, fast ? 8.0f : 4.0f, g_settings.frame_gen == FG_SHARP ? 1.0f : 0.0f,
+                       1.0f / (blk * field->width), 1.0f / (blk * field->height), 1.0f / blk};
+        VkImageView wi[3] = {post_view(hist), cv, post_view(field)};
         post_pass(cb, "fg_warp.frag", wi, 3, out, pw, false);
         gen = out;
         pred_ok = true;

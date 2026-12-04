@@ -100,6 +100,7 @@ bool framepace_title_ui(void) { return screen_up(1) || screen_up(0x38); }
 
 // (pause state 2: the pause menu's pages and the map; 4 is the quick menus over the game)
 bool framepace_menu_ui(void) { return *(uint32_t *)(uintptr_t)PAUSE_STATE == 2; }
+bool framepace_paused(void) { return *(uint32_t *)(uintptr_t)PAUSE_STATE != 0; }  // (any: menus, map, quick menus)
 
 int framepace_target(void) {
     static int forced = -2, movie = -2, menu = -2, event = -2;

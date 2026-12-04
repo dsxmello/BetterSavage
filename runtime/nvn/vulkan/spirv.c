@@ -156,10 +156,15 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
 // driver optimises anyway. SAVAGEWIND_VK_OPT=1 turns it back on (experiments).
 // The SPIR-V of src in the disk cache (compiled now if missing): 0 it was there, 1 compiled, -1 failed.
 int vk_spirv_ensure(const char *src, int stage) {
-    char path[512];
-    spirv_path(path, sizeof path, src_hash(src, stage));
-    struct stat st;
-    if (!getenv("SAVAGEWIND_VK_NO_SPIRV_CACHE") && !stat(path, &st) && st.st_size > 20) return 0;
+    char name[96];  // (vk_cache_read: the package's /app0/cache counts too on the PS4)
+    snprintf(name, sizeof name, "spirv/%s/%016llx.spz", vk_cache_dir_id(vk_spirv_id()), (unsigned long long)src_hash(src, stage));
+    FILE *f = getenv("SAVAGEWIND_VK_NO_SPIRV_CACHE") ? NULL : vk_cache_read(name);
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fclose(f);
+        if (sz > 20) return 0;
+    }
     size_t n = 0;
     uint32_t *spv = vk_glsl_to_spirv(src, stage, "precompile", &n);
     free(spv);
