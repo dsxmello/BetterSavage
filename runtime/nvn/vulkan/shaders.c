@@ -884,6 +884,72 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4(f, bc, 1.0);\n"
                "}\n";
     }
+    // fg_rows: the coarse search spread out: one output texel per block and per row of candidates (x = block x *
+    // (2r+1) + row), the best of its row (and, on row r, of zero and the predictors too); fg_pick keeps each block's
+    // best row. (One texel per block left ~500 threads of ~10,000 serial fetches each: ~6 ms of the PS4's GPU.)
+    // a.xy = the level's size, a.z = r, a.w = the predictors' scale (0: none).
+    if (!strcmp(name, "fg_rows.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D cur;\n"
+               "layout(set = 0, binding = 1) uniform sampler2D prev;\n"
+               "layout(set = 0, binding = 2) uniform sampler2D pred;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "float c[16];\n"
+               "ivec2 org, lim;\n"
+               "float cost(ivec2 mv) {\n"
+               "  float s = 0.0;\n"
+               "  for (int i = 0; i < 16; i++) {\n"
+               "    ivec2 q = clamp(org + ivec2(i & 3, i >> 2) * 2 + mv, ivec2(0), lim);\n"
+               "    s += abs(texelFetch(prev, q, 0).r - c[i]);\n"
+               "  }\n"
+               "  return s + 0.004 * float(abs(mv.x) + abs(mv.y));\n"
+               "}\n"
+               "void main() {\n"
+               "  int r = int(pc.a.z), n = 2 * r + 1;\n"
+               "  ivec2 t = ivec2(gl_FragCoord.xy);\n"
+               "  ivec2 blk = ivec2(t.x / n, t.y);\n"
+               "  int dy = t.x - blk.x * n - r;\n"
+               "  org = blk * 8 + 1;\n"
+               "  lim = ivec2(pc.a.xy) - 1;\n"
+               "  for (int i = 0; i < 16; i++) c[i] = texelFetch(cur, clamp(org + ivec2(i & 3, i >> 2) * 2, ivec2(0), lim), 0).r;\n"
+               "  ivec2 best = ivec2(0, dy);\n"
+               "  float bc = cost(best);\n"
+               "  for (int x = -r; x <= r; x++) {\n"
+               "    float cc = cost(ivec2(x, dy));\n"
+               "    if (cc < bc) { bc = cc; best = ivec2(x, dy); }\n"
+               "  }\n"
+               "  if (dy == 0 && pc.a.w > 0.0) {\n"
+               "    ivec2 psz = textureSize(pred, 0);\n"
+               "    const ivec2 nb[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));\n"
+               "    for (int k = 0; k < 5; k++) {\n"
+               "      ivec2 mv = ivec2(round(texelFetch(pred, clamp(blk + nb[k], ivec2(0), psz - 1), 0).xy * pc.a.w));\n"
+               "      float cc = cost(mv);\n"
+               "      if (cc < bc) { bc = cc; best = mv; }\n"
+               "    }\n"
+               "  }\n"
+               "  o = vec4(vec2(best), bc, 1.0);\n"
+               "}\n";
+    }
+    // fg_pick: each block's best of its 2r+1 rows (a.x = 2r+1)
+    if (!strcmp(name, "fg_pick.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set = 0, binding = 0) uniform sampler2D rows;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  int n = int(pc.a.x);\n"
+               "  ivec2 b = ivec2(gl_FragCoord.xy);\n"
+               "  vec4 best = texelFetch(rows, ivec2(b.x * n, b.y), 0);\n"
+               "  for (int i = 1; i < n; i++) {\n"
+               "    vec4 v = texelFetch(rows, ivec2(b.x * n + i, b.y), 0);\n"
+               "    if (v.z < best.z) best = v;\n"
+               "  }\n"
+               "  o = best;\n"
+               "}\n";
+    }
     // fg_warp: the frame halfway. Binding 0 the previous game image, 1 this one, 2 the fine field (vectors in 1/4
     // texels). a.xy = 1 / image size, a.z = 4 (field texels -> image texels), b.xy = 1 / (32 x the field's size): a
     // field texel covers 32x32 image texels. Of the vectors of the four nearest blocks and none, the one whose two

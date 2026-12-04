@@ -5648,7 +5648,7 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS of the presented image; 5, 6: FSR EASU / RCAS of the 3D scene, 7: its CAS
 // sharpening (scene_post); 8-16: frame generation (vk_fg_generate).
-enum { POST_IMAGES = 17 };
+enum { POST_IMAGES = 18 };
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) {
     static TexBackend img[POST_IMAGES];
     TexBackend *d = &img[i];
@@ -5865,7 +5865,7 @@ static void scene_post(Prog *pr, CmdRec *r) {
 // ---- Frame generation (Video > Frame generation; device.c present_locked presents what this returns before the game
 // image). Called once per game image, outside the window image's rendering. Post images: 8 the previous game image,
 // 9 / 10 luma at 1/4 (this / previous, swapping), 11 / 12 at 1/8, 13 / 14 the coarse field (this / last frame's),
-// 15 the fine field, 16 the generated frame. Returns the frame halfway between the previous game image and this one,
+// 15 the fine field, 16 the generated frame, 17 the coarse search's rows. Returns the frame halfway between the previous game image and this one,
 // or NULL: the first one, a new size or format, or after a frame over 100 ms (a load: no motion to follow).
 static bool fg_have;
 void vk_fg_reset(void) { fg_have = false; }
@@ -5901,9 +5901,14 @@ TexBackend *vk_fg_generate(TexBackend *cur) {
     TexBackend *gen = NULL;
     static bool pred_ok;  // last frame's coarse field is this run's (else its vectors x 0: no stale predictors)
     if (!fresh && !long_frame) {
-        float pc8[8] = {(float)w8, (float)h8, 12, pred_ok ? 1.0f : 0.0f, 0};
+        enum { R = 12 };
+        TexBackend *rows = post_image(17, bw8 * (2 * R + 1), bh8, ff);
+        float pc8[8] = {(float)w8, (float)h8, R, pred_ok ? 1.0f : 0.0f, 0};
         VkImageView fi[3] = {post_view(l8), post_view(l8p), post_view(fcp)};
-        post_pass(cb, "fg_flow.frag", fi, 3, fc, pc8, false);
+        post_pass(cb, "fg_rows.frag", fi, 3, rows, pc8, false);
+        float pk[8] = {2 * R + 1};
+        VkImageView pi[3] = {post_view(rows)};
+        post_pass(cb, "fg_pick.frag", pi, 1, fc, pk, false);
         float pc4[8] = {(float)w4, (float)h4, 2, 2, 1};
         VkImageView ri[3] = {post_view(l4), post_view(l4p), post_view(fc)};
         post_pass(cb, "fg_flow.frag", ri, 3, fine, pc4, false);

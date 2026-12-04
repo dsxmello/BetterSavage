@@ -772,6 +772,7 @@ static VkPresentModeKHR present_mode(char *have, size_t cap) {
     }
 }
 
+static bool sc_fg;  // the swapchain was made for frame generation (more images)
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
@@ -788,7 +789,10 @@ static void create_swapchain(void) {
     VkSurfaceFormatKHR sf = fmts[0];
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; break; }
-    uint32_t count = caps.minImageCount + 1;
+    // (frame generation: two presents a game frame; with three images the second's acquire waited for a refresh on
+    // the translating thread, -10% on the PS4)
+    uint32_t count = caps.minImageCount + 1 + (g_settings.frame_gen ? 2 : 0);
+    sc_fg = g_settings.frame_gen;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     VkSwapchainKHR old = g_vk.swapchain;
@@ -1089,7 +1093,7 @@ bool vk_frame_begin(const float clear[4]) {
     vk_present_idle();  // (the swapchain is externally synchronized: no acquire while the present thread presents)
     g_present_split[4] += SDL_GetTicksNS() - tp;
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height ||
-        atomic_exchange(&pres_stale, 0) || g_vk.sc_mode != wanted_present_mode())
+        atomic_exchange(&pres_stale, 0) || g_vk.sc_mode != wanted_present_mode() || sc_fg != g_settings.frame_gen)
         recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
