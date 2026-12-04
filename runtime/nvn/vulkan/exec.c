@@ -4125,18 +4125,25 @@ static bool pso_state_ok(const PipeState *s) {
     return true;
 }
 
+static _Atomic uint64_t pso_ns_load, pso_ns_prog, pso_ns_pipe;  // (thread time of each step, for the log)
 static void pso_warm_one(const PsoRec *r) {
     if (r->kind == 1) {
+        uint64_t t0 = SDL_GetTicksNS();
         ShaderInfo *vi = vk_translate_load_id(r->id[0], STAGE_VERTEX);
         ShaderInfo *fi = vi ? vk_translate_load_id(r->id[1], STAGE_FRAGMENT) : NULL;
+        uint64_t t1 = SDL_GetTicksNS();
+        atomic_fetch_add(&pso_ns_load, t1 - t0);
         bool made;
         const ProgBuild *b = fi && pso_state_ok(&r->u.g) ? prog_build(vi, fi, &made) : NULL;
+        uint64_t t2 = SDL_GetTicksNS();
+        atomic_fetch_add(&pso_ns_prog, t2 - t1);
         if (!b) { atomic_fetch_add(&pso_skipped, 1); return; }
         WarmPipe *w;
         if (!warm_get(vi, fi, &r->u.g, &w)) { atomic_fetch_add(&pso_found, 1); return; }
         VkPipeline p;
         VkResult res = make_graphics(&r->u.g, b->v, b->f, b->vs, b->fs, b->layout, &p);
         warm_done(w, p, res);
+        atomic_fetch_add(&pso_ns_pipe, SDL_GetTicksNS() - t2);
     } else {
         ShaderInfo *si = vk_translate_load_id(r->id[0], STAGE_COMPUTE);
         if (!si) { atomic_fetch_add(&pso_skipped, 1); return; }
@@ -4161,6 +4168,8 @@ static void *pso_worker(void *arg) {
         LOG("[pso] pre-warm done in %.0f ms: %d pipelines built, %d built first by draws, %d skipped (shaders missing or "
             "state unsupported); pipeline cache %d hits, %d misses\n", (SDL_GetTicksNS() - pso_t0) / 1e6, atomic_load(&pso_built),
             atomic_load(&pso_found), atomic_load(&pso_skipped), atomic_load(&pso_cache_hits), atomic_load(&pso_cache_misses));
+        LOG("[pso] pre-warm thread time: translations %.0f ms, programs %.0f ms, pipelines %.0f ms\n",
+            atomic_load(&pso_ns_load) / 1e6, atomic_load(&pso_ns_prog) / 1e6, atomic_load(&pso_ns_pipe) / 1e6);
         atomic_store(&pso_running, false);
     }
     return NULL;
@@ -4324,6 +4333,9 @@ static void pso_init(void) {
         return;
     // most of the CPU (as run_job), leaving some to the game booting meanwhile
     int n = SDL_GetNumLogicalCPUCores() - 4;
+#ifdef __ORBIS__
+    n = 6;  // (the PS4's 8 report 4 to spare, but the game waits on the pre-warm while it boots anyway: cores 0-5)
+#endif
     if (n < 2) n = 2;
     if (n > 16) n = 16;
     pso_t0 = SDL_GetTicksNS();
