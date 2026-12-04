@@ -1261,7 +1261,14 @@ static void present_progress(float done) {
     vk_frame_end(save ? "build/pso_wait.png" : NULL);
 }
 
-void vk_progress_frame(float done) { present_progress(done); }  // (main.c: the PS4's first-boot precompilation)
+void vk_progress_frame(float done) {  // (main.c: the PS4's first-boot precompilation)
+#ifdef __ORBIS__
+    extern void plat_power_tick(void);
+    static uint64_t last;
+    if (SDL_GetTicksNS() - last > 1000000000ull) { last = SDL_GetTicksNS(); plat_power_tick(); }
+#endif
+    present_progress(done);
+}  // (main.c: the PS4's first-boot precompilation)
 
 static uint64_t pso_wait(void) {  // ns waited
     if (!vk_pso_wait_needed()) return 0;
@@ -1269,7 +1276,7 @@ static uint64_t pso_wait(void) {  // ns waited
     float done = 0;
     int bars = 0;
     while (!vk_pso_wait(100, &done))
-        if (SDL_GetTicksNS() - t0 > 300000000ull) { present_progress(done); bars++; }
+        if (SDL_GetTicksNS() - t0 > 300000000ull) { vk_progress_frame(done); bars++; }
     uint64_t dt = SDL_GetTicksNS() - t0;
     LOG("[pso] frame %llu waited %.0f ms for the pipeline pre-warm (%d frames with the bar)\n", (unsigned long long)total_frames + 1,
         dt / 1e6, bars);

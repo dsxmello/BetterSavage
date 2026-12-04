@@ -36,6 +36,7 @@ int32_t sceKernelMprotect(const void *address, size_t length, int32_t protection
 uint32_t sceSysmoduleLoadModuleInternal(uint32_t id);
 int32_t sceSystemServiceLoadExec(const char *path, const char *args[]);
 int32_t sceSystemServiceHideSplashScreen(void);
+int32_t sceSystemServicePowerTick(void);
 void *scePthreadSelf(void);
 int scePthreadSetprio(void *thread, int prio);
 int scePthreadSetaffinity(void *thread, uint64_t mask);
@@ -545,6 +546,10 @@ void plat_first_frame(void) {
     static bool done;
     if (!done) { done = true; sceSystemServiceHideSplashScreen(); }
 }
+
+// Long waits without the controller (the first boot's shader bar): the system turns the screen off after its idle
+// time unless the game says it is busy.
+void plat_power_tick(void) { sceSystemServicePowerTick(); }
 
 bool plat_exe_path(char *buf, size_t size) {
     snprintf(buf, size, PS4_APP_DIR "/eboot.bin");
