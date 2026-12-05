@@ -140,6 +140,8 @@ typedef struct Tx {
     bool halted;
 } Tx;
 static Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
+static uint64_t split_why[4][2];  // split_join_ by reason (submit, journal commit, order point, list end): joins, ns
+static uint64_t split_draws[2];  // (draw_) by the queue thread, by the split worker
 static Tx tx_w = {.ctx = 1, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
                   .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static _Thread_local Tx *g_tx __attribute__((tls_model("initial-exec"))) = &tx_main;
@@ -274,7 +276,7 @@ typedef struct {
     int npools, cur_pool;
 } Sub;
 static int split_busy;  // (the queue thread) the worker has a part of the list
-static void split_join(void);
+static void split_join_(int why);
 static uint64_t split_stat[8];  // worker: journal reads it could not order, submissions skipped; overflows; GPU waits
 static Sub subs[2][SUBS];  // per context (Tx ctx), slot cur_sub of both in the same submission
 static int cur_sub;
@@ -469,7 +471,7 @@ void vk_gpuprof_report(void) {
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     if (g_tx->ctx) { split_stat[1]++; return; }  // (the worker never submits: its buffers go with the queue thread's)
-    if (split_busy) split_join();
+    if (split_busy) split_join_(0);
     vk_end_pass();
     Sub *s = sub();
     // The worker's buffers of this slot, if it recorded any for this submission, go first: it translates the earlier
@@ -807,7 +809,7 @@ static bool uubj_enabled(void) {
     return uubj_on;
 }
 static void uubj_commit(void) {
-    if (split_busy) split_join();  // (the worker reads memory as it was before the journal)
+    if (split_busy) split_join_(1);  // (the worker reads memory as it was before the journal)
     for (int i = 0; i < uubj_n; i++) memcpy((void *)(uintptr_t)uubj[i].lo, uubj_data + uubj[i].off, uubj[i].len);
     uubj_n = 0, uubj_used = 0;
     memset(uubj_pages, 0, sizeof uubj_pages);
@@ -5462,6 +5464,7 @@ have_pipe:
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (oq >= 0) vkCmdEndQuery(cb, oq_pool, (uint32_t)oq);
     stat_draws++;
+    split_draws[g_tx == &tx_w]++;
     chunk_draws++;
     if (pr->vi->writes_gmem || pr->fi->writes_gmem) {
         if (pr->vi->writes_gmem) gw_note(0);
@@ -6793,19 +6796,24 @@ static void *split_main(void *arg) {
 }
 static void split_log(void) {
     LOG("[vk] split: frame %llu, %llu of %llu lists, worker's share %.2f; worker %.1f ms (translating %.1f), queue waited %.1f ms, worker idle at the join "
-        "%.1f ms, waited for the journal %.1f ms; worker: %llu unordered journal reads, %llu submissions and %llu flushes skipped; %llu journal overflows\n",
+        "%.1f ms, waited for the journal %.1f ms; draws: queue %llu, worker %llu; worker: %llu unordered journal reads, %llu submissions and %llu flushes skipped; %llu journal overflows\n",
         (unsigned long long)renderer_present_count(), (unsigned long long)split_lists[0], (unsigned long long)split_lists[1], split_frac, split_ns[0] / 1e6, split_ns[3] / 1e6, split_ns[1] / 1e6,
-        split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
+        split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)split_draws[0], (unsigned long long)split_draws[1], (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
         (unsigned long long)split_stat[2]);
     LOG("[vk] split: the frame's lists' stretches: %llu-%llu %llu-%llu %llu-%llu %llu-%llu\n", (unsigned long long)split_gap[0].a0,
         (unsigned long long)split_gap[0].g1, (unsigned long long)split_gap[1].a0, (unsigned long long)split_gap[1].g1,
         (unsigned long long)split_gap[2].a0, (unsigned long long)split_gap[2].g1, (unsigned long long)split_gap[3].a0,
         (unsigned long long)split_gap[3].g1);
     memset(split_ns, 0, sizeof split_ns);
+    LOG("[vk] split: joins (waited ms): submit %llu (%.1f), journal %llu (%.1f), order point %llu (%.1f), list end %llu (%.1f)\n",
+        (unsigned long long)split_why[0][0], split_why[0][1] / 1e6, (unsigned long long)split_why[1][0], split_why[1][1] / 1e6,
+        (unsigned long long)split_why[2][0], split_why[2][1] / 1e6, (unsigned long long)split_why[3][0], split_why[3][1] / 1e6);
+    memset(split_why, 0, sizeof split_why);
+    memset(split_draws, 0, sizeof split_draws);
     split_uub_wait_ns = 0;
     memset(split_lists, 0, sizeof split_lists);
 }
-static void split_join(void) {  // (the queue thread)
+static void split_join_(int why) {  // (the queue thread)
     if (!(split_busy || split_pending) || g_tx->ctx) return;
     bool was_split = split_busy;
     if (g_tx->split == 2) {  // (never: the worker stops where this thread leaves its reading-ahead)
@@ -6823,11 +6831,12 @@ static void split_join(void) {  // (the queue thread)
     }
     uint64_t t1 = SDL_GetTicksNS();
     split_ns[1] += t1 - t0;
+    split_why[why][0]++, split_why[why][1] += t1 - t0;
     if (was_done) split_ns[2] += t0 - split_done_ns;
     // the worker's share: less when this thread waited for it, more when it sat idle (~0.2 ms either way: even)
     if (was_split && !was_done && t1 - t0 > 200000) split_frac -= 0.01;
     else if (was_split && was_done && t0 - split_done_ns > 200000) split_frac += 0.01;
-    split_frac = split_frac < 0.1 ? 0.1 : split_frac > 0.85 ? 0.85 : split_frac;
+    split_frac = split_frac < 0.01 ? 0.01 : split_frac > 0.85 ? 0.85 : split_frac;  // (draws crowd the stretch's start: 11% of its commands held 38% of its draws)
     atomic_store(&split_state, 0);
     split_busy = split_pending = 0;
 }
@@ -6977,12 +6986,12 @@ static void exec_list(uint64_t handle, int depth) {
             }
             if (skip) { p += r->size; continue; }
         } else if (__builtin_expect(split_busy, 0) && !g_tx->ctx && split_order_op(r->op)) {
-            split_join();  // (an order point: the worker's part first)
+            split_join_(2);  // (an order point: the worker's part first)
         }
         switch (r->op) {
         case CMD_END:
             if (lst_on) lst_end(depth);
-            if (!depth && (split_busy || split_pending)) split_join();
+            if (!depth && (split_busy || split_pending)) split_join_(3);
             if (!depth && uubj_n) uubj_commit();  // (the journal's writes in memory by the frame list's end)
             return;
         case CMD_JUMP: p = r->x[0]; continue;
