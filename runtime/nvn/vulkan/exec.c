@@ -4891,6 +4891,9 @@ static bool draw_must_happen(void) {
     }
     return false;
 }
+static int dry_prof;
+static uint64_t ser_hist[64][2];
+static int split_pending;
 static void draw_(CmdRec *r, bool indexed);
 static void draw(CmdRec *r, bool indexed) {
     PROFD_T0();
@@ -5484,6 +5487,10 @@ have_pipe:
     if (oq >= 0) vkCmdEndQuery(cb, oq_pool, (uint32_t)oq);
     stat_draws++;
     split_draws[g_tx->ctx == 1 ? 1 : g_tx->ctx ? 3 : split_busy ? 2 : 0]++;
+    if (__builtin_expect(dry_prof > 0, 0) && !g_tx->ctx && !split_busy) {  // (measuring: where the queue thread draws alone)
+        uint64_t b = g_tx->op_n / 1000;
+        ser_hist[b < 63 ? b : 63][split_pending ? 1 : 0]++;
+    }
     chunk_draws++;
     if (pr->vi->writes_gmem || pr->fi->writes_gmem) {
         if (pr->vi->writes_gmem) gw_note(0);
@@ -6692,6 +6699,35 @@ void vk_list_stats_frame(void) {  // (device.c, each present)
     memset(&lsum, 0, sizeof lsum);
 }
 
+// (measuring) SAVAGEWIND_VK_DRY_PROF=1: the queue thread's time reading the worker's part (split 2), by command: the
+// time from one command's start to the next one's, logged every 600 lists
+static int dry_prof = -1;
+static uint64_t dry_ns[CMD_COUNT], dry_n[CMD_COUNT], dry_t, dry_lists;
+static int dry_op = -1;
+static uint64_t ser_hist[64][2];  // (the queue thread's draws outside a split, by 1000 commands: none pending, pending)
+static void dry_note(int op) {
+    uint64_t now = SDL_GetTicksNS();
+    if (dry_op >= 0) dry_ns[dry_op] += now - dry_t, dry_n[dry_op]++;
+    dry_t = now, dry_op = op;
+}
+#define SPLIT_TRACE(...) do { if (dry_prof > 0 && renderer_present_count() % 1000 == 500) LOG(__VA_ARGS__); } while (0)
+static void dry_log(void) {
+    uint64_t tot = 0;
+    for (int i = 0; i < CMD_COUNT; i++) tot += dry_ns[i];
+    LOG("[vk] dry read: %.1f ms over %llu lists; by command (ms, count):", tot / 1e6, (unsigned long long)dry_lists);
+    for (int k = 0; k < 12; k++) {
+        int best = -1;
+        for (int i = 0; i < CMD_COUNT; i++) if (dry_ns[i] && (best < 0 || dry_ns[i] > dry_ns[best])) best = i;
+        if (best < 0) break;
+        LOG(" %d:%.1f/%llu", best, dry_ns[best] / 1e6, (unsigned long long)dry_n[best]);
+        dry_ns[best] = 0;
+    }
+    LOG("\n[vk] queue thread drawing alone, by 1000 commands (idle/pending):");
+    for (int i = 0; i < 64; i++) if (ser_hist[i][0] + ser_hist[i][1]) LOG(" %dk:%llu/%llu", i, (unsigned long long)ser_hist[i][0], (unsigned long long)ser_hist[i][1]);
+    LOG("\n");
+    memset(ser_hist, 0, sizeof ser_hist);
+    memset(dry_ns, 0, sizeof dry_ns), memset(dry_n, 0, sizeof dry_n);
+}
 static void exec_list(uint64_t handle, int depth);
 // ---- P4: a command list translated by two threads (SAVAGEWIND_VK_SPLIT=1, off by default)
 // The worker (its own context: Tx tx_w, command buffers, transient memory and vkrec ring) walks the list (split 3) to
@@ -6718,6 +6754,8 @@ static inline bool split_order_op(uint32_t op) {
 }
 static int split_midpass, split_multi;
 static void split_arm(void);
+static void split_part_end(Tx *t);
+static void split_try_arm(uint64_t a0);
 static inline bool split_cut(const Tx *t, const CmdRec *r, int depth) {
     if (r->op == CMD_SET_RENDER_TARGETS) return t->op_n >= t->op_cut;
     // (also inside a pass, SAVAGEWIND_VK_SPLIT_MIDPASS: the queue thread's part restarts it - barrier, load - as a
@@ -6727,21 +6765,43 @@ static inline bool split_cut(const Tx *t, const CmdRec *r, int depth) {
     return split_order_op(r->op);
 }
 static int split_on = -1, split_min, split_test;
+// Where the worker's part may start (the queue thread decides, the walking worker waits there): render-target changes,
+// and with SAVAGEWIND_VK_SPLIT_MIDPASS draws too (a big pass's draws before its stretch's first render-target change
+// were the queue thread's alone: ~1000 a frame, 01.37)
+static inline bool split_handover_op(uint32_t op) {
+    return op == CMD_SET_RENDER_TARGETS || ((op == CMD_DRAW_ARRAYS || op == CMD_DRAW_ELEMENTS) && split_midpass);
+}
 #define SPLIT_NS 4  // stretches split per list, at most
 static double split_fr[16 * SPLIT_NS], split_fr2[16 * SPLIT_NS];  // (0: not set yet, 0.45; with a second worker 0.3 each)
 #define split_frac split_fr[(split_k & 15) * SPLIT_NS + split_j]  // (one per stretch of each list: their draws crowd different places)
 #define split_frac2 split_fr2[(split_k & 15) * SPLIT_NS + split_j]  // (the second worker's, after the first's)
 static int split_nw = 1;  // workers: SAVAGEWIND_VK_SPLIT_W2=1, a second (tx_w2: reads the first's part, translates the next)
-static struct { uint64_t a0, g1; } split_gap[16][SPLIT_NS];  // lists by their place in the frame: the stretches last time
+static struct { uint64_t a0, g1; int ko; } split_gap[16][SPLIT_NS];  // lists by their place in the frame: the stretches last time
+// (ko: how many gaps of SPLIT_GAP commands or more between order points come before the stretch - positions move by
+// thousands of commands from frame to frame, and the number of order points too (a run of dispatches, 10-12): by
+// position, the 1st stretch's end came ~2000 early and the next one's start late, ~700 draws a frame the queue thread's
+// alone. Armed once as many gaps were passed - early, in a run of dispatches, it waits for the next draw - its end
+// guessed from last time's length)
+#define SPLIT_GAP 300
+static int sj_ngap;  // (this list's gaps of SPLIT_GAP or more so far)
+static uint64_t sj_last;  // (where the current gap started)
+static uint64_t arm_a0, arm_g1;
 static int split_ng[16], split_j;  // (how many; the one being translated)
-static uint64_t split_frame = ~0ull, sj_ord[256];  // (the order points of the list being translated: where)
+static uint64_t split_frame = ~0ull, sj_ord[256];
+static uint8_t sj_ordop[256];  // (their commands)  // (the order points of the list being translated: where)
 static int split_k, sj_nord;  // (the list's place in this frame; the handles change from frame to frame)
 static int split_pending;  // (the queue thread) the worker waits at render-target changes for a hand-over
-static _Atomic uint64_t sj_dec_n;  // the last render-target change the queue thread decided at (+1) ...
-static _Atomic int sj_dec;  // ... and what: 1 the worker's part starts there
+// The workers follow the queue thread through each list once (walking: split 3), never ahead of it: at each hand-over
+// command (split_handover_op) the queue thread publishes how far it came (sj_prog, its position + 1) or, where their part
+// starts, sj_go_at (the same, before sj_prog). After its part a worker walks on behind it. (Walked from the list's
+// start for each stretch before, 01.37: ~85000 commands a frame each, the parts starting late)
+static _Atomic uint64_t sj_prog, sj_go_at;
+static _Atomic unsigned split_lgen;  // (split_start) a list to follow ...
+static _Atomic int split_inlist;  // ... and the workers still in it
+static int split_awake;  // (the queue thread) they follow this list
+static _Thread_local unsigned sj_lg;  // (a worker) the list it follows
 static uint64_t split_handle;
-static _Atomic unsigned split_gen;  // (split_arm) a new list for the workers to walk ...
-static _Atomic int split_left;  // ... and how many of them have not returned yet
+static _Atomic int split_left;  // (split_decide) the workers whose part has not ended yet
 static uint64_t split_done_k[3];  // (when each worker returned)
 static pthread_mutex_t split_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t split_cv = PTHREAD_COND_INITIALIZER;
@@ -6797,14 +6857,12 @@ static void *split_main(void *arg) {
     extern void ps4_profile_thread(const char *name);
     if (!(split_test & 4)) ps4_profile_thread(k == 1 ? "txw" : "txw2");
 #endif
-    unsigned gen = 0;
     for (;;) {
         pthread_mutex_lock(&split_mu);
-        while (atomic_load(&split_gen) == gen) pthread_cond_wait(&split_cv, &split_mu);
-        gen = atomic_load(&split_gen);
+        while (atomic_load(&split_lgen) == sj_lg) pthread_cond_wait(&split_cv, &split_mu);
+        sj_lg = atomic_load(&split_lgen);
         pthread_mutex_unlock(&split_mu);
         uint64_t t0 = SDL_GetTicksNS();
-        sj_take = 0;
 #ifdef __ORBIS__
         {   // SAVAGEWIND_PS4_SAMPLE_TXW_AT=<frame>: sampled from that frame on (sampled from the start, the game crashed
             // while loading; see ps4_profile_thread)
@@ -6815,23 +6873,34 @@ static void *split_main(void *arg) {
         }
 #endif
         exec_list(split_handle, 0);
-        vk_end_pass();
-        me->split = 0;
-        uubj_lim = -1;
-        vr_sync();  // (its commands recorded before the queue thread ends its command buffers and submits)
-        uint64_t t1 = SDL_GetTicksNS();
-        split_done_k[k] = t1;
-        if (k == 1) {
-            split_ns[0] += t1 - t0;
-            if (sj_go_ns) split_ns[3] += t1 - sj_go_ns;
-        } else if (sj_go_ns) split_ns2 += t1 - sj_go_ns;
-        sj_go_ns = 0;
+        if (me->split == 1 || me->split == 2) split_part_end(me);  // (never: a part ends at the list's end in split_step)
+        me->split = 0, me->halted = false;
+        if (k == 1) split_ns[0] += SDL_GetTicksNS() - t0;
         pthread_mutex_lock(&split_mu);
-        atomic_fetch_sub(&split_left, 1);
+        atomic_fetch_sub(&split_inlist, 1);
         pthread_cond_broadcast(&split_cv);
         pthread_mutex_unlock(&split_mu);
     }
     return NULL;
+}
+// (a worker) its part ended: its commands recorded before the queue thread ends its command buffers and submits; then
+// it walks on
+static void split_part_end(Tx *t) {
+    vk_end_pass();
+    t->split = 3;
+    uubj_lim = -1;
+    vr_sync();
+    uint64_t t1 = SDL_GetTicksNS();
+    split_done_k[t->ctx] = t1;
+    if (sj_go_ns) {
+        if (t->ctx == 1) split_ns[3] += t1 - sj_go_ns;
+        else split_ns2 += t1 - sj_go_ns;
+    }
+    sj_go_ns = 0;
+    pthread_mutex_lock(&split_mu);
+    atomic_fetch_sub(&split_left, 1);
+    pthread_cond_broadcast(&split_cv);
+    pthread_mutex_unlock(&split_mu);
 }
 static void split_log(void) {
     LOG("[vk] split: frame %llu, %llu of %llu lists, worker's share %.2f %.2f %.2f; worker %.1f ms (translating %.1f), queue waited %.1f ms, worker idle at the join "
@@ -6875,6 +6944,7 @@ static void split_join_(int why) {  // (the queue thread)
     uint64_t t1 = SDL_GetTicksNS();
     split_ns[1] += t1 - t0;
     split_why[why][0]++, split_why[why][1] += t1 - t0;
+    SPLIT_TRACE("[trace] join why %d at %llu (j %d, busy %d)\n", why, (unsigned long long)g_tx->op_n, split_j, was_split);
     split_done_ns = split_done_k[1];
     if (was_done) split_ns[2] += t0 - split_done_ns;
     // each worker's share: less when this thread waited for it, more when it sat idle (~0.2 ms either way: even)
@@ -6887,14 +6957,20 @@ static void split_join_(int why) {  // (the queue thread)
     }
     if (split_nw > 1 && split_frac + split_frac2 > 0.9) split_frac2 = 0.9 - split_frac;
     split_busy = split_pending = 0;
-    if (why == 2 && split_multi && split_k < 16 && split_j + 1 < split_ng[split_k]) split_j++, split_arm();  // (the next stretch)
+    // (the next stretch, if one starts after this order point; the same one again if this order point came at a quarter
+    // of its length or less: armed early, in a run of dispatches with draws between them)
+    if (why == 2 && split_multi) {
+        if ((g_tx->op_n - arm_a0) * 4 > arm_g1 - arm_a0) split_j++;
+        split_try_arm(g_tx->op_n);
+    }
 }
-// (the worker, walking) the queue thread's decision at the render-target change c: 1 the worker's part starts here
-static int split_wait(uint64_t c) {
+// (a worker, walking, at the hand-over command c) 1: its part starts here, 0: walk on, -1: the list is over
+static int split_follow(uint64_t c) {
     for (int k = 0;; k++) {
-        uint64_t n = atomic_load_explicit(&sj_dec_n, memory_order_acquire);
-        if (n == c + 1) return atomic_load(&sj_dec);
-        if (n > c + 1) return 0;  // (decided past it: only a no goes on)
+        if (atomic_load_explicit(&sj_go_at, memory_order_acquire) == c + 1) return 1;
+        if (atomic_load_explicit(&sj_prog, memory_order_acquire) > c)
+            return atomic_load_explicit(&sj_go_at, memory_order_acquire) == c + 1;  // (published before sj_prog)
+        if (atomic_load_explicit(&split_lgen, memory_order_relaxed) != sj_lg) return -1;
         if (k < 4000) split_relax(); else sched_yield();
     }
 }
@@ -6914,22 +6990,30 @@ static void split_decide(Tx *q) {
         q->split = 2;
         sj_lim0 = uubj_n;
         atomic_store(&sj_npub, 0);
+        atomic_store(&split_left, split_nw);
         split_busy = 1;
         split_pending = 0;
         split_lists[0]++;
     }
-    atomic_store(&sj_dec, go);
-    atomic_store_explicit(&sj_dec_n, q->op_n + 1, memory_order_release);
+    SPLIT_TRACE("[trace] decide %d at %llu (j %d, a0 %llu g1 %llu, cut %llu)\n", go, (unsigned long long)q->op_n, split_j,
+                (unsigned long long)arm_a0, (unsigned long long)q->op_a0, (unsigned long long)q->op_cut);
+    if (go) atomic_store_explicit(&sj_go_at, q->op_n + 1, memory_order_release);
+    atomic_store_explicit(&sj_prog, q->op_n + 1, memory_order_release);
 }
 // (exec_list, before each command while a list is split) 0: on, 1: return (the worker's part ended), 2: skip it
 static int split_step(Tx *t, const CmdRec *r, int depth) {
     if (t->split == 3) {  // (the worker, walking)
         if (r->op == CMD_END && !depth) { t->halted = true; return 1; }
-        if (r->op == CMD_SET_RENDER_TARGETS && t->op_n >= t->op_a0 && split_wait(t->op_n)) {
-            t->split = t->ctx == 2 ? 2 : 1;  // (the second worker reads the first's part first)
-            uubj_lim = sj_lim0;
-            sj_go_ns = SDL_GetTicksNS();
-            return 0;
+        if (split_handover_op(r->op)) {
+            int f = split_follow(t->op_n);
+            if (f < 0) { t->halted = true; return 1; }
+            if (f) {
+                t->split = t->ctx == 2 ? 2 : 1;  // (the second worker reads the first's part first)
+                uubj_lim = sj_lim0;
+                sj_take = 0;
+                sj_go_ns = SDL_GetTicksNS();
+                return 0;
+            }
         }
         return r->op == CMD_CALL || r->op == CMD_JUMP || r->op == CMD_END ? 0 : 2;
     }
@@ -6939,19 +7023,32 @@ static int split_step(Tx *t, const CmdRec *r, int depth) {
             // (also past op_cut2 already: the queue thread's part starts at this same command - it journals no more, and
             // this worker would wait for its next UpdateUniformBuffer forever: 01.37's loading hang with SPLIT_MIN=1000)
             if ((r->op != CMD_SET_RENDER_TARGETS && r->op != CMD_DRAW_ARRAYS && r->op != CMD_DRAW_ELEMENTS) || t->op_n >= t->op_cut2) {
-                t->halted = true;
-                return 1;
+                split_part_end(t);
+                if (r->op == CMD_END && !depth) { t->halted = true; return 1; }
+                return 2;  // (the queue thread's)
             }
             t->split = 1, t->op_cut = t->op_cut2;
             memset(snap_ok, 0, sizeof snap_ok);  // (snap_ok: this thread's context, t)  // (the first worker drew over what they copied)
             return 0;
         }
-        if (t->split == 1) { t->halted = true; return 1; }  // (the worker: its part ends here)
+        if (t->split == 1) {  // (a worker: its part ends here, the command is the queue thread's)
+            split_part_end(t);
+            if (r->op == CMD_END && !depth) { t->halted = true; return 1; }
+            return 2;
+        }
         split_leave_dry();  // (the queue thread: its part from here on)
     }
     if (t->ctx) return 0;
-    if (split_order_op(r->op) && sj_nord < 256) sj_ord[sj_nord++] = t->op_n;
-    if (split_pending && r->op == CMD_SET_RENDER_TARGETS && t->op_n >= split_gap[split_k & 15][split_j].a0) split_decide(t);
+    if (split_order_op(r->op) && sj_nord < 256) sj_ordop[sj_nord] = (uint8_t)r->op, sj_ord[sj_nord++] = t->op_n;
+    if (split_order_op(r->op)) {
+        if (t->op_n >= sj_last + SPLIT_GAP) sj_ngap++;
+        sj_last = t->op_n + 1;
+        if (!split_busy && !split_pending && split_multi) split_try_arm(t->op_n + 1);  // (none split here)
+    }
+    if (split_awake && split_handover_op(r->op)) {
+        if (split_pending && t->op_n >= arm_a0) split_decide(t);
+        else atomic_store_explicit(&sj_prog, t->op_n + 1, memory_order_release);
+    }
     return 0;
 }
 // (backend_execute, the queue thread) the list from handle: the worker walks it, for a part of its longest stretch?
@@ -6980,44 +7077,71 @@ static void split_start(uint64_t handle) {
         }
         LOG("[vk] split: stretches of %d commands or more translated by %d threads: %s (test %d)\n", split_min, split_nw + 1, split_on ? "on" : "off", split_test);
     }
-    sj_nord = 0;
+    sj_nord = 0, sj_ngap = 0, sj_last = 0;
+    if (dry_prof < 0) dry_prof = getenv("SAVAGEWIND_VK_DRY_PROF") && atoi(getenv("SAVAGEWIND_VK_DRY_PROF")) > 0;
+    if (dry_prof > 0) { dry_op = -1; if (++dry_lists >= 600) dry_log(), dry_lists = 0; }
     if (!split_on) return;
     split_lists[1]++;
     if (split_lists[1] >= 300) split_log();
     if (renderer_present_count() != split_frame) split_frame = renderer_present_count(), split_k = 0;
     else split_k++;
     split_j = 0;
-    if (split_k >= 16 || !split_ng[split_k]) return;
     split_handle = handle;
+    if (split_k < 16 && split_ng[split_k]) {  // (a list split last time: the workers follow it)
+        atomic_store(&sj_go_at, 0);
+        atomic_store(&sj_prog, 0);
+        tx_w.split = tx_w2.split = 3, tx_w.op_n = tx_w2.op_n = 0, tx_w.halted = tx_w2.halted = false;
+        pthread_mutex_lock(&split_mu);
+        atomic_store(&split_inlist, split_nw);
+        atomic_fetch_add(&split_lgen, 1);
+        pthread_cond_broadcast(&split_cv);
+        pthread_mutex_unlock(&split_mu);
+        split_awake = 1;
+    }
+    split_try_arm(0);
+}
+// (the queue thread, at the list's start or just after an order point, a0 the next command) the stretch that starts
+// here last time, if any: armed
+static void split_try_arm(uint64_t a0) {
+    if (split_k >= 16 || !split_awake) return;
+    int ko = sj_ngap;
+    while (split_j < split_ng[split_k] && split_gap[split_k][split_j].ko < ko) split_j++;  // (missed: fewer order points)
+    if (split_j >= split_ng[split_k] || split_gap[split_k][split_j].ko != ko) return;
+    arm_a0 = a0, arm_g1 = a0 + (split_gap[split_k][split_j].g1 - split_gap[split_k][split_j].a0);
     split_arm();
 }
 // (the queue thread) the worker walks the list from its start to the stretch split_j and waits there for a hand-over
 static void split_arm(void) {
     if (!split_frac) split_frac = split_nw > 1 ? 0.3 : 0.45;
     if (!split_frac2) split_frac2 = 0.3;
-    g_tx->op_a0 = split_gap[split_k][split_j].g1;  // (the queue thread's: where the stretch ends, split_decide)
-    tx_w.split = 3, tx_w.op_n = 0, tx_w.op_a0 = split_gap[split_k][split_j].a0, tx_w.halted = false;
-    tx_w2.split = 3, tx_w2.op_n = 0, tx_w2.op_a0 = tx_w.op_a0, tx_w2.halted = false;
+    g_tx->op_a0 = arm_g1;  // (the queue thread's: where the stretch ends, split_decide)
     split_pending = 1;
-    // (op_n restarts with each list: the last list's decision would start the worker at the same position here, on
-    // its own, while this thread submitted its buffers under it - the 01.23 vkrec check's FATAL)
-    atomic_store(&sj_dec, 0);
-    atomic_store(&sj_dec_n, 0);
-    pthread_mutex_lock(&split_mu);
-    atomic_store(&split_left, split_nw);
-    atomic_fetch_add(&split_gen, 1);
-    pthread_cond_broadcast(&split_cv);
-    pthread_mutex_unlock(&split_mu);
+    SPLIT_TRACE("[trace] arm j %d at %llu: %llu-%llu\n", split_j, (unsigned long long)g_tx->op_n, (unsigned long long)arm_a0,
+                (unsigned long long)arm_g1);
 }
 // (backend_execute) the list's stretches without order points of split_min commands or more, for next time
 static void split_end(uint64_t handle) {
     (void)handle;
+    if (split_awake) {  // (the workers out of the list before the next one - op_n restarts: the 01.23 vkrec FATAL)
+        atomic_store_explicit(&sj_prog, ~0ull, memory_order_release);
+        for (int i = 0; i < 4000 && atomic_load(&split_inlist); i++) split_relax();
+        pthread_mutex_lock(&split_mu);
+        while (atomic_load(&split_inlist)) pthread_cond_wait(&split_cv, &split_mu);
+        pthread_mutex_unlock(&split_mu);
+        split_awake = 0;
+    }
+    if (dry_prof > 0 && renderer_present_count() % 1000 >= 500 && renderer_present_count() % 1000 < 503) {
+        LOG("[trace] frame %llu: %d order points of %llu commands:", (unsigned long long)renderer_present_count(), sj_nord, (unsigned long long)g_tx->op_n);
+        for (int i = 0; i < sj_nord; i++) LOG(" %llu:%d", (unsigned long long)sj_ord[i], sj_ordop[i]);
+        LOG("\n");
+    }
     if (split_on <= 0 || split_k >= 16) return;
     uint64_t prev = 0, total = g_tx->op_n;
-    int n = 0;
+    int n = 0, gaps = 0;
     for (int i = 0; i <= sj_nord && n < SPLIT_NS; i++) {
         uint64_t next = i < sj_nord ? sj_ord[i] : total;
-        if (next >= prev + (uint64_t)split_min) split_gap[split_k][n].a0 = prev, split_gap[split_k][n].g1 = next, n++;
+        if (next >= prev + (uint64_t)split_min) split_gap[split_k][n].a0 = prev, split_gap[split_k][n].g1 = next, split_gap[split_k][n].ko = gaps, n++;
+        if (next >= prev + SPLIT_GAP) gaps++;
         prev = next + 1;
     }
     split_ng[split_k] = n;
@@ -7043,6 +7167,7 @@ static void exec_list(uint64_t handle, int depth) {
         }
         g_tx->op_n++;
         if (r->op < CMD_COUNT) op_counts[r->op]++;
+        if (__builtin_expect(dry_prof > 0, 0) && !g_tx->ctx) dry_note(g_tx->split == 2 && r->op != CMD_CALL ? (int)r->op : -1);
         if (g_debug_frame && getenv("SAVAGEWIND_LOG_OPS"))
             LOG("[op] %u depth %d: %llx %llx %llx %llx %llx\n", r->op, depth, (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                 (unsigned long long)r->x[2], (unsigned long long)r->x[3], (unsigned long long)r->x[4]);
