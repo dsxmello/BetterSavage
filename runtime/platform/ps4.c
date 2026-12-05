@@ -82,6 +82,17 @@ static bool back_chunk(uint64_t i) {
                 atomic_store(&g_state[i], 0);
                 return false;
             }
+            // (direct memory comes as it was left) zeroed through a mapping of its own first: once mapped at its place,
+            // another thread's access no longer faults and goes ahead - a memset there wiped what it wrote meanwhile
+            // (the split worker's loading crash: game data gone, a bad pointer)
+            void *z = NULL;
+            if (sceKernelMapDirectMemory(&z, CHUNK, SCE_KERNEL_PROT_CPU_RW, 0, phys, CHUNK) != 0) {
+                sceKernelReleaseDirectMemory(phys, CHUNK);
+                atomic_store(&g_state[i], 0);
+                return false;
+            }
+            memset(z, 0, CHUNK);
+            sceKernelMunmap(z, CHUNK);
             void *p = (void *)(uintptr_t)(g_lo + i * CHUNK);
             if (sceKernelMapDirectMemory(&p, CHUNK, SCE_KERNEL_PROT_CPU_RW | SCE_KERNEL_PROT_GPU_RW,
                                          SCE_KERNEL_MAP_FIXED, phys, CHUNK) != 0) {
@@ -89,7 +100,6 @@ static bool back_chunk(uint64_t i) {
                 atomic_store(&g_state[i], 0);
                 return false;
             }
-            memset(p, 0, CHUNK);  // (direct memory comes as it was left)
             g_phys[i] = phys;
             atomic_fetch_add(&g_backed, CHUNK);
             atomic_store(&g_state[i], 2);
