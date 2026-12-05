@@ -524,6 +524,15 @@ void ps4_profile_thread(const char *name) {
             plat_log("[plat] txw priority %d: 0x%x\n", atoi(e), r);
         }
     }
+    // SAVAGEWIND_PS4_HITCH_DUMP=1: the threads registered for hang dumps without the sampler (exec.c vk_prof_frame dumps
+    // their stacks at frames over 300 ms after loading: SYNC_LAG=3's slow state)
+    {
+        static int hd = -1;
+        if (hd < 0) hd = getenv("SAVAGEWIND_PS4_HITCH_DUMP") && atoi(getenv("SAVAGEWIND_PS4_HITCH_DUMP")) > 0;
+        extern void ps4_watch_thread(const char *name);
+        static int guests;  // (16 watched at most: the host's own threads, the first guests - the main one among them)
+        if (hd && !sampling() && (strncmp(name, "guest", 5) || guests++ < 10)) ps4_watch_thread(strdup(name));
+    }
     if (!sampling()) return;
     // The translation worker sampled (its SIGPROF every ms) made the game crash while loading, in guest code reading
     // through bad pointers - 3 of 3 runs; not sampled, or the sampler off, 0 of 3 (2026-12-05, 01.24-01.26; cause not

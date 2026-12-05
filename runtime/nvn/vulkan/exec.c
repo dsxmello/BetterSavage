@@ -1094,6 +1094,16 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
             ((double)dt - ex - present_ns) / 1e6, g_pace_sleep_ns / 1e6, (unsigned long long)(cum_draws - l_draws),
             (unsigned long long)(cum_submits - l_subs),
             atomic_load(&stat_compiles), (cum_xwait - l_xwait) / 1e6);
+#ifdef __ORBIS__
+        static int dumps;  // (SAVAGEWIND_PS4_HITCH_DUMP=1) every watched thread's stack at the first slow frames in play
+        if (dt > 300000000ull && frame > 2500 && dumps < 3 && getenv("SAVAGEWIND_PS4_HITCH_DUMP")) {
+            extern void ps4_dump_thread_stacks(const char *path, const char *reason);
+            char path[96];
+            snprintf(path, sizeof path, "/data/savagewind/hitch-%d.txt", dumps++);
+            ps4_dump_thread_stacks(path, "hitch");
+            LOG("[hitch] thread stacks in %s\n", path);
+        }
+#endif
     }
     { extern uint64_t g_present_split[6]; memset(g_present_split, 0, sizeof g_present_split); }
     g_pace_sleep_ns = 0;
