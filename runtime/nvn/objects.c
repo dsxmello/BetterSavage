@@ -233,7 +233,9 @@ int nvn_sync_lag(void) {  // (cmdbuf.c: then command memory written again never 
     if (on < 0) on = getenv("SAVAGEWIND_SYNC_LAG") ? atoi(getenv("SAVAGEWIND_SYNC_LAG")) : 0;
     return on;
 }
-#define sync_lag() (nvn_sync_lag() == 1)  // (2, a test: the command records only, waits as without)
+// (2, a test: the command records only, waits as without; 3: the translation of the fence waited for, as without the
+// lag - what it copied of guest memory is this frame's - but the GPU only up to the fence before)
+#define sync_lag() (nvn_sync_lag() == 1 || nvn_sync_lag() == 3)
 
 static void qop_run(const QOp *o) {
     switch (o->op) {
@@ -404,7 +406,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
         pthread_mutex_unlock(&g_q_lock);
     }
     if (lag_ticket) {
-        queue_wait(lag_ticket);
+        queue_wait(nvn_sync_lag() == 3 ? s->ticket : lag_ticket);
         uint64_t seq = g_fence_hist[lag_ticket % FENCE_HIST].ticket == lag_ticket ? g_fence_hist[lag_ticket % FENCE_HIST].seq : 0;
         uint64_t tq1 = frame_split() ? plat_now_ns() : 0;
         if (host_work()) kernel_host_work_begin();
