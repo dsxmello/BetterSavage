@@ -487,6 +487,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     if (!s->main_begun && !s->upload_begun && !wl[1] && !wl[2] && !wait && !signal) return;
     VkCommandBufferSubmitInfo cbs[6];
     int n = 0;
+    for (int k = 1; k < 3; k++) if (wl[k]) vr_sync_ring(k);  // (the workers' commands recorded before their buffers end here)
     for (int k = 1; k < 3; k++) {
         Sub *w = &subs[k][cur_sub];
         if (wl[k] && w->upload_begun) {
@@ -6899,8 +6900,7 @@ static void *split_main(void *arg) {
 static void split_part_end(Tx *t) {
     vk_end_pass();
     t->split = 0;
-    uubj_lim = -1;
-    vr_sync();
+    uubj_lim = -1;  // (vkrec records its commands meanwhile: vk_submit_extra waits for its ring)
     uint64_t t1 = SDL_GetTicksNS();
     split_done_k[t->ctx] = t1;
     if (sj_go_ns) {

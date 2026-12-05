@@ -109,6 +109,23 @@ void vr_sync(void) {
     pthread_mutex_unlock(&r_lock);
 }
 
+// Until ring k (another thread's) has been recorded up to what was put in it so far: the queue thread before it ends
+// and submits a split worker's command buffers (the worker went on without waiting: vr_sync there was 18% of its time)
+void vr_sync_ring(int k) {
+    if (r_on <= 0 || k < 0 || k >= NRINGS || !rings[k].buf) return;
+    uint64_t h = atomic_load(&rings[k].head);
+    wake();
+    for (int i = 0; i < 2000; i++) {
+        if (atomic_load_explicit(&rings[k].tail, memory_order_acquire) == h) return;
+        cpu_relax();
+    }
+    pthread_mutex_lock(&r_lock);
+    atomic_store(&r_waiting, true);
+    while (atomic_load(&rings[k].tail) != h) plat_cond_wait_ms(&r_done, &r_lock, 1);
+    atomic_store(&r_waiting, false);
+    pthread_mutex_unlock(&r_lock);
+}
+
 static void wait_room(uint64_t need) {  // until the consumer is no more than RING - need behind
     while (put_at + need - atomic_load_explicit(&r_tail, memory_order_acquire) > RING) {
         wake();

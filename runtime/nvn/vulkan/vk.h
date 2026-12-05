@@ -168,6 +168,7 @@ bool vk_replace_file(const char *tmp, const char *path);  // rename over an exis
 // ---- command recording on a thread of its own (vkrec.c): the backend's vkCmd* calls go through vr_Cmd*
 bool vr_enabled(void);
 void vr_sync(void);  // until every command put has been recorded
+void vr_sync_ring(int k);  // until another thread's ring k has been recorded so far
 void vr_use_ring(int k);  // (vkrec.c) the calling thread puts its commands into ring k (1: the translation worker)
 #define CB_ VkCommandBuffer cb
 void vr_CmdBindPipeline(CB_, VkPipelineBindPoint bp, VkPipeline p);
