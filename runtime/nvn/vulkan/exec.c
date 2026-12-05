@@ -7149,7 +7149,7 @@ static void split_end(uint64_t handle) {
 
 static void exec_list(uint64_t handle, int depth) {
     TX_LOCAL();
-    uint64_t p = handle;
+    uint64_t p = handle, njump = 0;
     if (lst_on < 0) lst_on = getenv("SAVAGEWIND_VK_LIST_STATS") != NULL;
     if (lst_on) lst_begin(depth);
     for (int guard = 0; guard < 10000000; guard++) {
@@ -7198,7 +7198,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (!depth && (split_busy || split_pending)) split_join_(3);
             if (!depth && uubj_n) uubj_commit();  // (the journal's writes in memory by the frame list's end)
             return;
-        case CMD_JUMP: p = r->x[0]; continue;
+        case CMD_JUMP: p = r->x[0]; njump++; continue;
         case CMD_CALL: {
             const uint64_t *h = x;
             if (g_debug_frame && getenv("SAVAGEWIND_LOG_OPS"))
@@ -7465,6 +7465,14 @@ static void exec_list(uint64_t handle, int depth) {
         default: break;
         }
         p += r->size;
+    }
+    {   // (the walk cut off: a list without its end - the frames of ~870 ms a frame, SYNC_LAG=3's slow state?)
+        static int told;
+        const CmdRec *r = (const CmdRec *)(uintptr_t)p;
+        if (told++ < 20)
+            LOG("[vk] list walk cut off after 10M commands: list %llx depth %d ctx %d, at %llx op %u size %u, %llu jumps, op_n %llu\n",
+                (unsigned long long)handle, depth, g_tx->ctx, (unsigned long long)p, r->op, (unsigned)r->size, (unsigned long long)njump,
+                (unsigned long long)g_tx->op_n);
     }
 }
 
