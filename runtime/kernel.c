@@ -1,6 +1,9 @@
 // A small Horizon kernel: handles, threads, synchronization, memory, and the SVC dispatcher.
 #include <limits.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <malloc.h>  // (_aligned_malloc)
+#endif
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -594,7 +597,21 @@ static void *thread_main(void *arg) {
 }
 
 static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int prio, int core) {
-    KThread *t = calloc(1, sizeof *t);
+    // (aligned: Cpu is aligned(16) and the game code stores its vector registers with vmovaps; the PS4's heap gave a
+    // misaligned KThread now and then - a #GP in the new thread's first function, the split's loading crash)
+#ifdef _WIN32
+    KThread *t = _aligned_malloc((sizeof *t + 63) & ~(size_t)63, 64);
+#else
+    KThread *t = aligned_alloc(64, (sizeof *t + 63) & ~(size_t)63);
+#endif
+    if (!t) { LOG("FATAL: no memory for a thread\n"); abort(); }
+    memset(t, 0, sizeof *t);
+    {
+        static int told;
+        void *probe = calloc(1, sizeof *t);
+        if (((uintptr_t)probe & 15) && told++ < 4) LOG("[kernel] calloc gave a misaligned thread block (%p)\n", probe);
+        free(probe);
+    }
     t->svc_now = -1;
     pthread_cond_init(&t->cond, NULL);
     t->obj.type = KOBJ_THREAD;
@@ -1456,7 +1473,11 @@ void kernel_reset(void) {
     for (KThread *t = g_threads, *next; t; t = next) {
         next = t->anext;
         pthread_cond_destroy(&t->cond);
+#ifdef _WIN32
+        _aligned_free(t);
+#else
         free(t);
+#endif
     }
     g_threads = NULL;
     g_waitlist = NULL;
