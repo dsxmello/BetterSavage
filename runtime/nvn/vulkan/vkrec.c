@@ -37,7 +37,7 @@ typedef struct { uint32_t op, size; } Hdr;  // size: the whole entry, a multiple
 
 // A ring per recording thread (the queue thread's, 0; the translation worker's, 1: vr_use_ring), each run in its own
 // order by this thread; the thread putting commands reaches its own through r_cur.
-#define NRINGS 2
+#define NRINGS 3
 typedef struct {
     uint8_t *buf;
     _Atomic uint64_t head, tail;  // bytes put / run (never wrap: the position is % RING)

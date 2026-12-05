@@ -245,9 +245,10 @@ void ps4_pin_thread(int role) {
     uint64_t mask = role == 1 ? pin_mask("SAVAGEWIND_PS4_PIN_QUEUE", 1ull << 4)
                     : role == 2 ? pin_mask("SAVAGEWIND_PS4_PIN_VKREC", 1ull << 5)
                     : role == 4 ? pin_mask("SAVAGEWIND_PS4_PIN_TXW", 1ull << 6)
+                    : role == 5 ? pin_mask("SAVAGEWIND_PS4_PIN_TXW2", guest)  // (the second worker: no core of its own left)
                     : role == 3 ? pin_mask("SAVAGEWIND_PS4_PIN_MAIN", guest)
                     : role == 0 ? guest : g_cpus;
-    static int logged[5];
+    static int logged[6];
     if (role >= 0 && !__atomic_exchange_n(&logged[role], 1, __ATOMIC_RELAXED))
         plat_log("[plat] pin role %d: cpus 0x%llx\n", role, (unsigned long long)mask);
     int r = scePthreadSetaffinity(scePthreadSelf(), mask);
@@ -514,6 +515,7 @@ void ps4_heap_private_arena(const char *name);  // (ps4/ps4_runtime.cpp: a mallo
 void ps4_profile_thread(const char *name) {
     if (!strcmp(name, "queue")) ps4_pin_thread(1), ps4_heap_private_arena(name);  // (see ps4_pin_thread; guest threads: kernel.c thread_main)
     else if (!strcmp(name, "vkrec")) ps4_pin_thread(2), ps4_heap_private_arena(name);
+    else if (!strcmp(name, "txw2")) ps4_pin_thread(5), ps4_heap_private_arena(name);
     else if (!strcmp(name, "txw")) {
         ps4_pin_thread(4), ps4_heap_private_arena(name);
         // SAVAGEWIND_PS4_PRIO_TXW=<256..767>: the worker's priority (700 as every host thread: the guests' 500..689 took
@@ -537,7 +539,7 @@ void ps4_profile_thread(const char *name) {
     // The translation worker sampled (its SIGPROF every ms) made the game crash while loading, in guest code reading
     // through bad pointers - 3 of 3 runs; not sampled, or the sampler off, 0 of 3 (2026-12-05, 01.24-01.26; cause not
     // found). SAVAGEWIND_PS4_SAMPLE_TXW=1 samples it anyway.
-    if (!strcmp(name, "txw") && !(getenv("SAVAGEWIND_PS4_SAMPLE_TXW") && atoi(getenv("SAVAGEWIND_PS4_SAMPLE_TXW")) > 0)) return;
+    if (!strncmp(name, "txw", 3) && !(getenv("SAVAGEWIND_PS4_SAMPLE_TXW") && atoi(getenv("SAVAGEWIND_PS4_SAMPLE_TXW")) > 0)) return;
     ps4_sampler_start();  // (once)
     ps4_sampler_register_thread(strdup(name));  // (kept: the sampler holds the pointer)
 }
