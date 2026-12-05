@@ -141,7 +141,7 @@ typedef struct Tx {
 } Tx;
 static Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static uint64_t split_why[4][2];  // split_join_ by reason (submit, journal commit, order point, list end): joins, ns
-static uint64_t split_draws[2];  // (draw_) by the queue thread, by the split worker
+static uint64_t split_draws[3];  // (draw_) by the queue thread, by the split worker
 static Tx tx_w = {.ctx = 1, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
                   .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static _Thread_local Tx *g_tx __attribute__((tls_model("initial-exec"))) = &tx_main;
@@ -5464,7 +5464,7 @@ have_pipe:
     else vkCmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (oq >= 0) vkCmdEndQuery(cb, oq_pool, (uint32_t)oq);
     stat_draws++;
-    split_draws[g_tx == &tx_w]++;
+    split_draws[g_tx == &tx_w ? 1 : split_busy ? 2 : 0]++;
     chunk_draws++;
     if (pr->vi->writes_gmem || pr->fi->writes_gmem) {
         if (pr->vi->writes_gmem) gw_note(0);
@@ -6697,13 +6697,18 @@ static inline bool split_order_op(uint32_t op) {
     default: return false;
     }
 }
+static int split_midpass;
 static inline bool split_cut(const Tx *t, const CmdRec *r, int depth) {
     if (r->op == CMD_SET_RENDER_TARGETS) return t->op_n >= t->op_cut;
+    // (also inside a pass, SAVAGEWIND_VK_SPLIT_MIDPASS: the queue thread's part restarts it - barrier, load - as a
+    // render-target change to the same targets would; a big pass alone held the worker's share above its balance)
+    if ((r->op == CMD_DRAW_ARRAYS || r->op == CMD_DRAW_ELEMENTS) && split_midpass) return t->op_n >= t->op_cut;
     if (r->op == CMD_END) return !depth;
     return split_order_op(r->op);
 }
 static int split_on = -1, split_min, split_test;
-static double split_frac = 0.45;
+static double split_fr[16] = {0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45, 0.45};
+#define split_frac split_fr[split_k & 15]  // (one per list of the frame: their draws crowd different places)
 static struct { uint64_t a0, g1; } split_gap[16];  // lists by their place in the frame: the stretch last time
 static uint64_t split_frame = ~0ull, sj_ord[256];  // (the order points of the list being translated: where)
 static int split_k, sj_nord;  // (the list's place in this frame; the handles change from frame to frame)
@@ -6795,10 +6800,10 @@ static void *split_main(void *arg) {
     return NULL;
 }
 static void split_log(void) {
-    LOG("[vk] split: frame %llu, %llu of %llu lists, worker's share %.2f; worker %.1f ms (translating %.1f), queue waited %.1f ms, worker idle at the join "
-        "%.1f ms, waited for the journal %.1f ms; draws: queue %llu, worker %llu; worker: %llu unordered journal reads, %llu submissions and %llu flushes skipped; %llu journal overflows\n",
-        (unsigned long long)renderer_present_count(), (unsigned long long)split_lists[0], (unsigned long long)split_lists[1], split_frac, split_ns[0] / 1e6, split_ns[3] / 1e6, split_ns[1] / 1e6,
-        split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)split_draws[0], (unsigned long long)split_draws[1], (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
+    LOG("[vk] split: frame %llu, %llu of %llu lists, worker's share %.2f %.2f %.2f; worker %.1f ms (translating %.1f), queue waited %.1f ms, worker idle at the join "
+        "%.1f ms, waited for the journal %.1f ms; draws: queue %llu (%llu beside the worker), worker %llu; worker: %llu unordered journal reads, %llu submissions and %llu flushes skipped; %llu journal overflows\n",
+        (unsigned long long)renderer_present_count(), (unsigned long long)split_lists[0], (unsigned long long)split_lists[1], split_fr[0], split_fr[1], split_fr[2], split_ns[0] / 1e6, split_ns[3] / 1e6, split_ns[1] / 1e6,
+        split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)(split_draws[0] + split_draws[2]), (unsigned long long)split_draws[2], (unsigned long long)split_draws[1], (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
         (unsigned long long)split_stat[2]);
     LOG("[vk] split: the frame's lists' stretches: %llu-%llu %llu-%llu %llu-%llu %llu-%llu\n", (unsigned long long)split_gap[0].a0,
         (unsigned long long)split_gap[0].g1, (unsigned long long)split_gap[1].a0, (unsigned long long)split_gap[1].g1,
@@ -6896,6 +6901,7 @@ static void split_start(uint64_t handle) {
         split_min = getenv("SAVAGEWIND_VK_SPLIT_MIN") ? atoi(getenv("SAVAGEWIND_VK_SPLIT_MIN")) : 4000;
         // (bisecting the loading crash with the split on but no list split, 2026-12-05) SAVAGEWIND_VK_SPLIT_TEST bits:
         // 1 no worker thread (and no list split), 2 no locks for two threads, 4 the worker not registered (sampler, arena)
+        split_midpass = getenv("SAVAGEWIND_VK_SPLIT_MIDPASS") ? atoi(getenv("SAVAGEWIND_VK_SPLIT_MIDPASS")) : 1;
         split_test = getenv("SAVAGEWIND_VK_SPLIT_TEST") ? atoi(getenv("SAVAGEWIND_VK_SPLIT_TEST")) : 0;
         if (split_test & 1) split_min = 0x7fffffff;
         if (split_on && !(split_test & 1)) {
