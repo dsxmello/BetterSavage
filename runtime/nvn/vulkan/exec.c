@@ -7137,6 +7137,15 @@ static void exec_list(uint64_t handle, int depth) {
             if (m == 1) return;
             if (m == 2) { g_tx->op_n++; p += r->size; continue; }  // (the worker walking: not its part yet)
         }
+        if (__builtin_expect(r->size == 0 || r->op >= CMD_COUNT, 0)) {
+            // (not a record: a called list whose memory holds something else - SYNC_LAG=3 + split, 01.40-01.41: first
+            // record 0x01cdc0de with size 0, walked to the 10M guard, ~800 ms a frame; cause not found yet) ends here
+            static int told;
+            if (told++ < 20)
+                LOG("[vk] list %llx depth %d ctx %d: no record at %llx (op %u size %u) - list ended there\n", (unsigned long long)handle,
+                    depth, g_tx->ctx, (unsigned long long)p, r->op, (unsigned)r->size);
+            return;
+        }
         g_tx->op_n++;
         if (r->op < CMD_COUNT) op_counts[r->op]++;
         if (__builtin_expect(dry_prof > 0, 0) && !g_tx->ctx) dry_note(g_tx->split == 2 && r->op != CMD_CALL ? (int)r->op : -1);
