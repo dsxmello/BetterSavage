@@ -37,13 +37,20 @@ def run(args, place):
             env[k] = v
         logp = os.path.join(tmp, 'log.txt')
         with open(logp, 'wb') as log:
-            p = subprocess.Popen([os.path.join(TREE, args.exe), 'extracted'], cwd=TREE, env=env, stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+            cmd = [os.path.join(TREE, args.exe), 'extracted']
+            if args.perf:  # (perf record from --perf-delay s on: the game's own threads, by name, with perf report --comm)
+                cmd = ['perf', 'record', '-F', '997', '-D', str(int(args.perf_delay * 1000)), '-o',
+                       args.perf.format(place=place), '--'] + cmd
+            p = subprocess.Popen(cmd, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 p.wait(timeout=args.secs)
             except subprocess.TimeoutExpired:
-                os.killpg(p.pid, 9)
-                p.wait()
+                os.killpg(p.pid, 2 if args.perf else 9)  # (perf writes its file on SIGINT)
+                try:
+                    p.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, 9)
+                    p.wait()
         data = open(logp, 'rb').read()
         if args.keep_log:
             shutil.copy(logp, args.keep_log.format(place=place))
@@ -67,6 +74,8 @@ def main():
     ap.add_argument('--ini', action='append', default=[], help='an extra settings line, e.g. "upscaler = fsr1"')
     ap.add_argument('--hidden', action='store_true')
     ap.add_argument('--env', action='append', default=[])
+    ap.add_argument('--perf', help='perf record into this file, e.g. /tmp/p-{place}.data')
+    ap.add_argument('--perf-delay', type=float, default=60, help='seconds before perf starts recording')
     ap.add_argument('--keep-log', help='copy each log here, e.g. /tmp/x-{place}.log')
     args = ap.parse_args()
     for place in args.places:

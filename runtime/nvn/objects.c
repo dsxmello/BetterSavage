@@ -222,6 +222,19 @@ static void frame_split_log(void) {
     #undef FS
 }
 
+// SAVAGEWIND_SYNC_LAG=1: an nvnSyncWait on a queued fence waits for the fence queued before it instead (BOTW waits
+// at each frame for the fence of the frame it just submitted: translation and GPU of that frame, with nothing of the
+// next one overlapping them; ~30% of the PS4's main thread). The fences' tickets and GPU submissions, by ticket:
+#define FENCE_HIST 64
+static struct { uint64_t ticket, seq; } g_fence_hist[FENCE_HIST];
+static uint64_t g_fence_tickets[FENCE_HIST], g_nfence;  // tickets in queue order (under g_q_lock)
+int nvn_sync_lag(void) {  // (cmdbuf.c: then command memory written again never overwrites records in place)
+    static int on = -1;
+    if (on < 0) on = getenv("SAVAGEWIND_SYNC_LAG") ? atoi(getenv("SAVAGEWIND_SYNC_LAG")) : 0;
+    return on;
+}
+#define sync_lag() (nvn_sync_lag() == 1)  // (2, a test: the command records only, waits as without)
+
 static void qop_run(const QOp *o) {
     switch (o->op) {
     case QOP_EXEC:
@@ -229,7 +242,13 @@ static void qop_run(const QOp *o) {
         backend_execute(o->a);
         if (frame_split()) g_fs_x1 = plat_now_ns();
         break;
-    case QOP_FENCE: { NvnSync *s = o->p; s->seq = renderer_fence_seq(); s->signaled = 1; break; }
+    case QOP_FENCE: {
+        NvnSync *s = o->p;
+        s->seq = renderer_fence_seq(); s->signaled = 1;
+        uint64_t t = g_q_done + 1;  // (this operation's ticket)
+        g_fence_hist[t % FENCE_HIST].ticket = t; g_fence_hist[t % FENCE_HIST].seq = s->seq;
+        break;
+    }
     case QOP_PRESENT:
         backend_present(o->p);
         if (frame_split()) frame_split_log();
@@ -340,6 +359,9 @@ NVN(nvnQueueFenceSync) {
     NvnSync *s = sync_of(A(1));
     if (async_exec()) {
         s->ticket = queue_put(QOP_FENCE, 0, s);
+        pthread_mutex_lock(&g_q_lock);
+        g_fence_tickets[g_nfence++ % FENCE_HIST] = s->ticket;
+        pthread_mutex_unlock(&g_q_lock);
         TL("fence %llx queued as %llu (lr %llx)", (unsigned long long)A(1), (unsigned long long)s->ticket, (unsigned long long)c->x[30]);
         return;
     }
@@ -368,12 +390,32 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     static int whole = -1;  // SAVAGEWIND_SYNC_ALL=1: old behaviour, wait for all submitted work
     if (whole < 0) whole = getenv("SAVAGEWIND_SYNC_ALL") ? 1 : 0;
     NvnSync *s = sync_of(A(0));
-    TL("syncwait %llx seq %llu ticket %llu (fence seq now %llu, done %llu, lr %llx)", (unsigned long long)A(0),
-       (unsigned long long)s->seq, (unsigned long long)s->ticket, (unsigned long long)renderer_fence_seq(),
+    TL("syncwait %llx seq %llu ticket %llu in_list %d (fence seq now %llu, done %llu, lr %llx)", (unsigned long long)A(0),
+       (unsigned long long)s->seq, (unsigned long long)s->ticket, (int)s->in_list, (unsigned long long)renderer_fence_seq(),
        (unsigned long long)vk_completed_seq(), (unsigned long long)c->x[30]);
     // the queue first: up to the fence that sets it (a fence inside a command list: everything submitted so far)
     uint64_t tq0 = frame_split() ? plat_now_ns() : 0;
     if (frame_split() && s->ticket) g_fs_sync0 = tq0;
+    uint64_t lag_ticket = 0;
+    if (async_exec() && sync_lag() && !flush && !whole && !s->in_list && s->ticket) {
+        pthread_mutex_lock(&g_q_lock);  // (the fence queued just before this one's, if still in the history)
+        for (uint64_t i = g_nfence; i > 1 && i + FENCE_HIST > g_nfence + 1; i--)
+            if (g_fence_tickets[(i - 1) % FENCE_HIST] == s->ticket) { lag_ticket = g_fence_tickets[(i - 2) % FENCE_HIST]; break; }
+        pthread_mutex_unlock(&g_q_lock);
+    }
+    if (lag_ticket) {
+        queue_wait(lag_ticket);
+        uint64_t seq = g_fence_hist[lag_ticket % FENCE_HIST].ticket == lag_ticket ? g_fence_hist[lag_ticket % FENCE_HIST].seq : 0;
+        uint64_t tq1 = frame_split() ? plat_now_ns() : 0;
+        if (host_work()) kernel_host_work_begin();
+        if (seq) renderer_wait_seq(seq);
+        else { queue_wait(s->ticket); renderer_wait_seq(s->seq); }  // (fell out of the history: as without the lag)
+        if (host_work()) kernel_host_work_end();
+        if (frame_split()) { g_fs_waits++; g_fs_qwait += tq1 - tq0; g_fs_gwait += plat_now_ns() - tq1; }
+        TL("syncwait done (fence %llu: seq %llu)", (unsigned long long)lag_ticket, (unsigned long long)seq);
+        RET(0);
+        return;
+    }
     if (async_exec()) queue_wait(flush || whole || s->in_list ? ~0ull : s->ticket);
     uint64_t tq1 = frame_split() ? plat_now_ns() : 0;
     if (host_work()) kernel_host_work_begin();

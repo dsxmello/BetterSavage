@@ -594,7 +594,7 @@ void* __wrap_memalign(size_t alignment, size_t size) {
 // Gives the calling thread a private arena if it is one of Savage Wind's busy host threads (platform/ps4.c
 // ps4_profile_thread: the NVN -> Vulkan translation and its recording thread).
 void ps4_heap_private_arena(const char* name) {
-    static const char* const busy[] = {"queue", "vkrec"};
+    static const char* const busy[] = {"queue", "vkrec", "txw"};
     if (t_arena || !name || !getHeap())
         return;
     bool wanted = false;

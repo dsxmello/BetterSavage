@@ -65,7 +65,9 @@ typedef uint32_t __attribute__((vector_size(16), may_alias)) simd_vreg_t;
 #define FPCR_RM (3u << 22)
 // FPCR settings the fast paths below can't follow: they go through the slow ones. On x86-64 FZ isn't one of them: the
 // thread's MXCSR follows it (rt_fpcr_write, below).
-#if defined(__x86_64__)
+#if defined(__x86_64__) && defined(SW_LEAN_FP)
+#define FPCR_SLOW 0  // (lean: round to nearest always; rt_fpcr_write tells if the game asks for another mode)
+#elif defined(__x86_64__)
 #define FPCR_SLOW FPCR_RM
 #else
 #define FPCR_SLOW (FPCR_FZ | FPCR_RM)
@@ -258,8 +260,14 @@ SI void simd_setround(int fe) {
 // the open world). Each guest thread is a host thread of its own whose FP code is the guest's, and lifted FPCR writes
 // are the only ones (new threads start with FPCR 0 and the host's default MXCSR). The one difference: a result that
 // rounds up to the smallest normal may be kept, where ARM (tininess before rounding) flushes it.
+#ifdef SW_LEAN_FP
+void rt_lean_fp_rounding(uint64_t fpcr);  // (cpu.c: logs it, once)
+#endif
 SI void rt_fpcr_write(Cpu *c, uint64_t v) {
     c->fpcr = v & 0x7c00000ull;
+#ifdef SW_LEAN_FP
+    if (__builtin_expect(c->fpcr & FPCR_RM, 0)) rt_lean_fp_rounding(c->fpcr);
+#endif
     unsigned m = _mm_getcsr() & ~0x8040u;  // (FTZ bit 15, DAZ bit 6)
     _mm_setcsr(c->fpcr & FPCR_FZ ? m | 0x8040u : m);
 }
@@ -271,6 +279,15 @@ SI void rt_fpcr_write(Cpu *c, uint64_t v) { c->fpcr = v & 0x7c00000ull; }
 
 // Fused multiply-add (simd_fp.h SIMD_FMA): the FMA instructions where the target has them; x86-64 game code built
 // without them (the compatible target, runtime/gamebuild.c) uses its own, which follows MXCSR as they do.
+// SW_LEAN_FP (game code only, ps4/build.sh SW_GEN_OPT): single precision in double (the product is exact: one rounding
+// short of fused, ties aside), double precision and vectors unfused.
+#if defined(SW_LEAN_FP) && !defined(__FMA__)
+SI float lean_fma_s(float x, float y, float z) { return (float)((double)x * y + z); }
+SI double lean_fma_d(double x, double y, double z) { return x * y + z; }
+SI vf32 lean_fma_vs(vf32 x, vf32 y, vf32 z) { return x * y + z; }
+SI vf64 lean_fma_vd(vf64 x, vf64 y, vf64 z) { return x * y + z; }
+#define SIMD_FMA(x, y, z) _Generic((x), float: lean_fma_s, double: lean_fma_d, vf32: lean_fma_vs, vf64: lean_fma_vd)(x, y, z)
+#endif
 #if defined(__x86_64__) && !defined(__FMA__)
 #include "simd_softfma.h"
 #define SIMD_SOFT_FMA 1

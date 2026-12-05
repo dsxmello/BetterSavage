@@ -388,7 +388,26 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     }
 }
 
+// (exec.c worker) Two threads translate when the translation worker is on (g_tex_mt): the tables here that translation
+// grows or frees (backends made and expired, views, dead objects) are then theirs under tex_mu, which nests.
+bool g_tex_mt;
+static pthread_mutex_t tex_mu;
+static pthread_once_t tex_mu_once = PTHREAD_ONCE_INIT;
+static void tex_mu_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&tex_mu, &a);
+    pthread_mutexattr_destroy(&a);
+}
+static void tex_unlock_(bool *held) { if (*held) pthread_mutex_unlock(&tex_mu); }
+// (the scope from here on, when two threads translate)
+#define TEX_GUARD() \
+    bool tex_held_ __attribute__((cleanup(tex_unlock_))) = g_tex_mt; \
+    if (tex_held_) { pthread_once(&tex_mu_once, tex_mu_init); pthread_mutex_lock(&tex_mu); }
+
 static void defer(Dead d) {
+    TEX_GUARD();
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
     d.seq = vk_pending_seq();
     dead[ndead++] = d;
@@ -555,11 +574,16 @@ static TexBackend *tex_backend(NvnTexture *t) {
     if (b) {
         if (t->finalized) b->used_frame = renderer_present_count();
         if (rs_stale(b)) {  // output resolution changed: reallocate
-            destroy_image(b);
-            create_image(t, b);
+            TEX_GUARD();
+            if (rs_stale(b)) {  // (still: the other translating thread may have done it meanwhile)
+                destroy_image(b);
+                create_image(t, b);
+            }
         }
         return b;
     }
+    TEX_GUARD();
+    if (t->backend) return tex_backend(t);  // (made by the other translating thread meanwhile)
     static uint64_t expired_at = ~0ull;  // the lists run to thousands in the open world: once a frame is enough
     if (expired_at != renderer_present_count()) {
         expired_at = renderer_present_count();
@@ -662,13 +686,13 @@ static uint64_t hash_full(const uint8_t *p, uint64_t n) {
 }
 #endif
 
-// 8 bytes at each of up to 512 places (a byte at each of 4096 was a cache miss per byte: ~50 textures a frame are
-// sampled in the open world; 2048 places were still ~2.5% of the PS4's queue thread). A texture the game streams
+// 8 bytes at each of up to 256 places (a byte at each of 4096 was a cache miss per byte: ~60 textures a frame are
+// sampled in the open world; 2048 places were still ~2.5% of the PS4's queue thread, 512 ~3%). A texture the game streams
 // new texels into changes all over; a partly rewritten one is caught by the full hash (every 120 frames, and every
 // frame once it has changed: dynamic).
 static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     uint64_t h = 1469598103934665603ull;
-    uint64_t words = n / 8, step = words > 512 ? words / 512 : 1;
+    uint64_t words = n / 8, step = words > 256 ? words / 256 : 1;
     for (uint64_t i = 0; i < words; i += step) { uint64_t w; memcpy(&w, p + i * 8, 8); h = (h ^ w) * 1099511628211ull; h ^= h >> 29; }
     for (uint64_t i = words * 8; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h ^ n;
@@ -1000,6 +1024,19 @@ void vk_trace_dump(NvnTexture *t) {
 }
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
+    if (g_tex_mt) {  // (two threads translate: without tex_mu when there is nothing to do - every texture of every draw
+        // came here, and the two threads queued for it; the cases below are those where the rest returns b untouched)
+        TexBackend *b = t->backend;
+        uint64_t frame = vk_frame_counter();
+        if (b && trace_mode == 0 && !rs_stale(b) && !b->pending_rgba && !(b->glyph_gen && b->glyph_gen != glyphs_generation()) &&
+            !__atomic_load_n(&t->cpu_levels, __ATOMIC_ACQUIRE) &&
+            (b->gpu_owned || (!for_render && t->addr && t->target != 10 && b->uploaded &&
+                              (b->checked_frame == frame || (!b->dynamic && ((frame + ((uintptr_t)b >> 6)) & 7)))))) {
+            if (t->finalized) b->used_frame = renderer_present_count();
+            return b;
+        }
+    }
+    TEX_GUARD();  // (uploads and the hashes they keep: one thread at a time)
     TexBackend *b = tex_backend(t);
     if (!for_render && !b->gpu_owned && vk_trace_tex(t))  // (CPU-owned: guest memory is uploaded when it changed)
         vk_trace_event(t, 1, NULL, 0, "use: CPU-owned, uploaded %d dynamic %d", b->uploaded, b->dynamic);
@@ -1027,6 +1064,7 @@ void renderer_mark_gpu_owned(NvnTexture *t) { tex_backend(t)->gpu_owned = true; 
 
 // Guest memory -> image for every level, whoever owns the image (exec.c: linear render targets the CPU wrote).
 void vk_texture_reload(NvnTexture *t) {
+    TEX_GUARD();
     TexBackend *b = tex_backend(t);
     upload_levels(t, b, ~0u);
 }
@@ -1040,6 +1078,7 @@ void renderer_make_scalable(NvnTexture *t) { vk_make_scalable_like(t, NULL); }
 
 // ... at the scale of `like` (another attachment of the same pass; NULL: the scene's)
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
+    TEX_GUARD();  // (two translating threads at once destroyed the same image twice)
     TexBackend *b = tex_backend(t);
     uint8_t g = like ? tex_backend(like)->rs_group : RS_SCENE;
     if (b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
@@ -1068,16 +1107,24 @@ void renderer_upload_rgba(NvnTexture *t, const void *rgba, uint32_t w, uint32_t 
 
 // ================================================================== views
 #define VIEW_TAB 16384
-typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; } ViewEnt;
+typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; uint32_t seq; } ViewEnt;  // (seq: odd while written)
 static ViewEnt view_tab[VIEW_TAB];
 
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
+static void view_clear(ViewEnt *e) {  // (the unlocked readers in vk_image_view: see seq)
+    uint32_t sq = e->seq;
+    __atomic_store_n(&e->seq, sq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->b = NULL, e->view = VK_NULL_HANDLE;
+    __atomic_store_n(&e->seq, sq + 2, __ATOMIC_RELEASE);
+}
 static void views_forget(TexBackend *b) {
+    TEX_GUARD();
     vk_view_gen++;
     for (int i = 0; i < VIEW_TAB; i++)
-        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
+        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_clear(&view_tab[i]); }
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,
@@ -1085,7 +1132,22 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     uint64_t k1 = (uint64_t)type | (uint64_t)fmt << 8 | (uint64_t)lv0 << 40 | (uint64_t)nlv << 48 | (uint64_t)aspect << 56;
     uint64_t k2 = (uint64_t)ly0 | (uint64_t)nly << 16 | (uint64_t)sw.r << 32 | (uint64_t)sw.g << 40 | (uint64_t)sw.b << 48 | (uint64_t)sw.a << 56;
     uint64_t h = ((uint64_t)(uintptr_t)b * 0x9E3779B97F4A7C15ull) ^ (k1 * 0xC2B2AE3D27D4EB4Full) ^ (k2 * 0x165667B19E3779F9ull);
-    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (VIEW_TAB - 1);
+    uint32_t slot0 = (uint32_t)(h ^ (h >> 32)) & (VIEW_TAB - 1), slot = slot0;
+    // (found without the lock: an entry is read between two equal, even counts - not mid-write)
+    for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1)) {
+        ViewEnt *e = &view_tab[slot];
+        uint32_t s0 = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        TexBackend *eb = e->b;
+        bool hit = eb == b && e->k1 == k1 && e->k2 == k2;
+        VkImageView v = e->view;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!(s0 & 1) && __atomic_load_n(&e->seq, __ATOMIC_RELAXED) == s0) {
+            if (hit) return v;
+            if (!eb) break;
+        }
+    }
+    TEX_GUARD();  // (made under the lock: looked for again, another thread may have made it)
+    slot = slot0;
     for (int probe = 0; probe < 16; probe++, slot = (slot + 1) & (VIEW_TAB - 1)) {
         ViewEnt *e = &view_tab[slot];
         if (e->b == b && e->k1 == k1 && e->k2 == k2) return e->view;
@@ -1103,7 +1165,11 @@ VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uin
     }
     ViewEnt *e = &view_tab[slot];
     if (e->b) { defer((Dead){.view = e->view}); vk_view_gen++; }  // evict (16 probes taken)
-    *e = (ViewEnt){b, k1, k2, v};
+    uint32_t sq = e->seq;
+    __atomic_store_n(&e->seq, sq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->b = b, e->k1 = k1, e->k2 = k2, e->view = v;
+    __atomic_store_n(&e->seq, sq + 2, __ATOMIC_RELEASE);
     return v;
 }
 
@@ -1202,6 +1268,8 @@ VkImageView vk_dummy_view(int textype) {
     static TexBackend dummies[10];
     static VkImageView views[10];
     if (textype < 0 || textype >= 10) textype = TEXTYPE_2D;
+    if (__atomic_load_n(&views[textype], __ATOMIC_ACQUIRE)) return views[textype];
+    TEX_GUARD();
     if (views[textype]) return views[textype];
     TexBackend *b = &dummies[textype];
     VkImageViewType vt = view_type_for(textype);

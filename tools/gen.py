@@ -414,7 +414,7 @@ class Module:
     def emit_function(self, entry, end, labels, tables, hle):
         if entry in hle:
             self._refs = set()
-            return [f'void {fname(entry)}(Cpu *c) {{', f'    {sanitize(hle[entry])}(c);', '}']
+            return [f'SW_GUEST_CC void {fname(entry)}(Cpu *c) {{', f'    {sanitize(hle[entry])}(c);', '}']
         # Jump tables are emulated (jump_table), so their cases are known; one whose emulation missed some still
         # reaches the right instruction through the all-instruction fallback: a label on every instruction and a
         # switch over all of them. With an unresolved table ('all') that is the function's normal path. Otherwise
@@ -428,7 +428,7 @@ class Module:
         if not tables or 'all' in tables.values():
             out = vin + self._emit_body(entry, end, labels, tables, refs, 'plain', p) + vout
         else:
-            out = [f'static void {fname(entry)}_r(Cpu *c);']
+            out = [f'static SW_GUEST_CC void {fname(entry)}_r(Cpu *c);']
             out += vin + self._emit_body(entry, end, labels, tables, refs, 'fast', p) + vout
             out += self._emit_body(entry, end, labels, tables, refs, 'resume')
         self._refs = refs
@@ -472,13 +472,15 @@ class Module:
                 return ''
             LI = OUT = {}
         ALL = promote.ALL
+        # (calls out of the module and indirect ones: the callee-saved registers and sp left alone, promote.UCALL_IN)
+        UIN, UOUT = (promote.UCALL_IN, promote.UCALL_OUT & ~promote.NO_RELOAD) if promoted else (promote.ABI_IN, promote.ABI_OUT)
         if mode == 'resume':
             # (optnone: optimized, its switch made the copy as slow to build as the function used to be, and it is
             # never run in practice. Unoptimized, its frame can reach ~250 KB: guest threads have 256 MB host stacks)
-            head = f'__attribute__((cold, noinline, optnone)) static void {fname(entry)}_r(Cpu *c) {{'
+            head = f'__attribute__((cold, noinline, optnone)) static SW_GUEST_CC void {fname(entry)}_r(Cpu *c) {{'
             out = [head, '    goto L_dispatch;']
         else:
-            out = [f'void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
+            out = [f'SW_GUEST_CC void {fname(entry)}(Cpu *c) {{', f'    FN_ENTER({hx(entry)});']
             if promoted and f.ref:
                 out.append('    ' + promote.declare(f.ref))
             if promoted and f.vref is not None:
@@ -553,15 +555,17 @@ class Module:
                 elif self.in_text(t):
                     refs.add(t)
                     dirty[0] |= promote.X30
-                    out.append(f'    {lr} {st(LI.get(t, ALL), promote.V_ARG)}{fname(t)}(c);{ld(OUT.get(t, ALL))}')
+                    cs = promote.CS if promoted and t in self.promo_abi else 0  # (left alone: promote.CS)
+                    out.append(f'    {lr} {st(LI.get(t, ALL) & ~cs, promote.V_ARG)}{fname(t)}(c);'
+                               f'{ld(OUT.get(t, ALL) & ~(cs | (promote.NO_RELOAD if cs else 0)))}')
                 else:
                     dirty[0] |= promote.X30
-                    out.append(f'    {lr} c->pc = {hx(t)}; {st(promote.ABI_IN, promote.V_ARG)}RT_CALL(c);'
-                               f'{ld(promote.ABI_OUT)}')
+                    out.append(f'    {lr} c->pc = {hx(t)}; {st(UIN, promote.V_ARG)}RT_CALL(c);'
+                               f'{ld(UOUT)}')
             elif k == 'blr':
                 dirty[0] |= promote.X30
                 out.append(f'    c->pc = {sub(ins.target)}; {sub(f"c->x[30] = {hx(a + 4)};")} '
-                           f'{st(promote.ABI_IN, promote.V_ARG)}RT_CALL(c);{ld(promote.ABI_OUT)}')
+                           f'{st(UIN, promote.V_ARG)}RT_CALL(c);{ld(UOUT)}')
             elif k == 'br':
                 jt = tables.get(a)
                 if jt == 'all':
@@ -731,7 +735,7 @@ def generate(name, nso, base, outdir, opts, sites=None):
                 ('#include "simd.h"\n' if m.lifter.sc else '')]
         if any('rt_setjmp_slot(' in l for l in body):
             text += ['#include <setjmp.h>\njmp_buf *rt_setjmp_slot(Cpu *c, uint64_t gbuf);\n']
-        text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
+        text += [f'SW_GUEST_CC void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
         text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
         text += ['\n'.join(body), '\n']
         write_if_changed(path, ''.join(text))
@@ -746,7 +750,7 @@ def generate(name, nso, base, outdir, opts, sites=None):
     with io.StringIO() as f:
         f.write('#include "cpu.h"\n')
         for a in order:
-            f.write(f'void {fname(a)}(Cpu *c);\n')
+            f.write(f'SW_GUEST_CC void {fname(a)}(Cpu *c);\n')
         # (a module without functions still gets its arrays: C has no empty initializer)
         f.write(f'const uint64_t {name}_fn_addrs[] = {{\n')
         f.write(',\n'.join(hx(a) for a in order) or '0')

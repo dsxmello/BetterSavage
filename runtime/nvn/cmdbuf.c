@@ -163,7 +163,10 @@ static Shadow *shadow_switch(Shadow *old, uint64_t used, bool recording, uint64_
     if (lo < hi) {
         int a = live_index(lo);
         Shadow *same = a < g_nlive && LIVE(a)->lo == lo && LIVE(a)->win == hi ? LIVE(a) : NULL;
-        if (same && (same->users == (same == old)) && !(recording && same == old)) sh = same;
+        // (SAVAGEWIND_SYNC_LAG: the translating thread may still be reading the records of the frame before: a new
+        // shadow, the old one's blocks kept for three frames like any dead one's)
+        extern int nvn_sync_lag(void);
+        if (same && (same->users == (same == old)) && !(recording && same == old) && !nvn_sync_lag()) sh = same;
         else {
             int end = a;
             while (end < g_nlive && LIVE(end)->lo <= lo) end++;

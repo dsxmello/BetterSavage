@@ -1665,3 +1665,10 @@ KSharedMem *kernel_create_shared_memory(uint64_t size, void (*on_map)(KSharedMem
     *handle = kernel_new_handle(&s->obj);
     return s;
 }
+
+// (SW_LEAN_FP game code, simd.h rt_fpcr_write) the game asked for a rounding mode other than nearest, which the lean FP
+// ops don't follow: told once, so a lean build's odd results can be traced to it.
+void rt_lean_fp_rounding(uint64_t fpcr) {
+    static int told;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED)) LOG("[fp] lean FP: the game set FPCR %#llx (rounding mode %llu): not followed\n", (unsigned long long)fpcr, (unsigned long long)((fpcr >> 22) & 3));
+}

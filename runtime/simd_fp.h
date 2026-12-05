@@ -21,7 +21,11 @@ SI int FN(iszero)(U u) { return !(u & ~SGN); }
 // on x86-64 - makes true for denormals, so they were kept instead of flushed.)
 SI int FN(isden)(U u) { return !(u & EXPM) && (u & (MINN - 1)); }
 SI T FN(flush)(T x) { U u = FN(fb)(x); return FN(isden)(u) ? FN(fv)(u & SGN) : x; }
+#if defined(SW_LEAN_FP) && defined(__x86_64__)
+SI T FN(fz)(Cpu *c, T x) { (void)c; return x; }  // (lean: MXCSR's DAZ flushes inputs, compares included)
+#else
 SI T FN(fz)(Cpu *c, T x) { return __builtin_expect(c->fpcr & FPCR_FZ, 0) ? FN(flush)(x) : x; }
+#endif
 SI T FN(neg)(T x) { return FN(fv)(FN(fb)(x) ^ SGN); }
 
 // FPProcessNaN(s): first signalling NaN (quietened), else first quiet NaN, else (invalid op) default NaN
@@ -89,7 +93,11 @@ SI T FN(soft_fma1)(T x, T y, T z) {
    : (op) == FOP_RSQRTS ? SIMD_FMA(a, b, KK(3)) * KK(0.5) : (a))
 
 // Lanes whose fast result needs fixing: NaN results (NaN operand or invalid op), RSQRTS overflow.
+#ifdef SW_LEAN_FP  // (lean: NaN results as the host makes them; only RSQRTS keeps its fix)
+#define FBAD(op, r) ((op) == FOP_RSQRTS ? ((r) != (r)) | (__builtin_elementwise_abs(r) == K(INFINITY)) : ((r) != (r)) & 0)
+#else
 #define FBAD(op, r) ((op) == FOP_RSQRTS ? ((r) != (r)) | (__builtin_elementwise_abs(r) == K(INFINITY)) : (r) != (r))
+#endif
 
 // (3 + a*b) / 2 with one rounding (a already negated): halve a normal operand first, so a product beyond
 // the format's range (which the fast path rounds to inf, or to the largest normal when rounding down) is exact.
@@ -192,7 +200,11 @@ SN VT FN(vslow)(Cpu *c, int op, VT a, VT b, VT d) {
 SI VTU FN(vsel)(VTS m, VTU x, VTU y) { return (x & (VTU)m) | (y & ~(VTU)m); }
 
 SI VT FN(vfz)(Cpu *c, VT a) {
+#if defined(SW_LEAN_FP) && defined(__x86_64__)
+    if (0) {  // (lean: see fz)
+#else
     if (__builtin_expect(c->fpcr & FPCR_FZ, 0)) {
+#endif
         VTU u = (VTU)a;
         VTS den = ((u & (MINN - 1)) != 0) & ((u & EXPM) == 0);  // (fraction bits: as isden)
         a = (VT)FN(vsel)(den, u & SGN, u);

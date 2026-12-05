@@ -224,16 +224,20 @@ static uint64_t pin_mask(const char *name, uint64_t def) {
     uint64_t m = e && *e ? strtoull(e, NULL, 16) & g_cpus : 0;
     return m ? m : def;
 }
-// role: 0 a guest thread, 3 the game's main thread, 1 the queue thread, 2 vkrec, -1 any other host thread
+// role: 0 a guest thread, 3 the game's main thread, 1 the queue thread, 2 vkrec, 4 the translation worker
+// (SAVAGEWIND_VK_SPLIT: CPU 6, beside the queue thread's L2, and then not the guests'), -1 any other host thread
 void ps4_pin_thread(int role) {
     pthread_once(&g_pin_once, pin_init);
     if (!g_cpus) return;
-    uint64_t guest = pin_mask("SAVAGEWIND_PS4_PIN_GUEST", g_cpus & ~0x30ull);
+    static int split = -1;
+    if (split < 0) split = getenv("SAVAGEWIND_VK_SPLIT") && atoi(getenv("SAVAGEWIND_VK_SPLIT")) > 0;
+    uint64_t guest = pin_mask("SAVAGEWIND_PS4_PIN_GUEST", g_cpus & ~(split ? 0x70ull : 0x30ull));
     uint64_t mask = role == 1 ? pin_mask("SAVAGEWIND_PS4_PIN_QUEUE", 1ull << 4)
                     : role == 2 ? pin_mask("SAVAGEWIND_PS4_PIN_VKREC", 1ull << 5)
+                    : role == 4 ? pin_mask("SAVAGEWIND_PS4_PIN_TXW", 1ull << 6)
                     : role == 3 ? pin_mask("SAVAGEWIND_PS4_PIN_MAIN", guest)
                     : role == 0 ? guest : g_cpus;
-    static int logged[4];
+    static int logged[5];
     if (role >= 0 && !__atomic_exchange_n(&logged[role], 1, __ATOMIC_RELAXED))
         plat_log("[plat] pin role %d: cpus 0x%llx\n", role, (unsigned long long)mask);
     int r = scePthreadSetaffinity(scePthreadSelf(), mask);
@@ -500,7 +504,21 @@ void ps4_heap_private_arena(const char *name);  // (ps4/ps4_runtime.cpp: a mallo
 void ps4_profile_thread(const char *name) {
     if (!strcmp(name, "queue")) ps4_pin_thread(1), ps4_heap_private_arena(name);  // (see ps4_pin_thread; guest threads: kernel.c thread_main)
     else if (!strcmp(name, "vkrec")) ps4_pin_thread(2), ps4_heap_private_arena(name);
+    else if (!strcmp(name, "txw")) {
+        ps4_pin_thread(4), ps4_heap_private_arena(name);
+        // SAVAGEWIND_PS4_PRIO_TXW=<256..767>: the worker's priority (700 as every host thread: the guests' 500..689 took
+        // its CPU whenever they ran there, unpinned)
+        const char *e = getenv("SAVAGEWIND_PS4_PRIO_TXW");
+        if (e && *e) {
+            int r = scePthreadSetprio(scePthreadSelf(), atoi(e));
+            plat_log("[plat] txw priority %d: 0x%x\n", atoi(e), r);
+        }
+    }
     if (!sampling()) return;
+    // The translation worker sampled (its SIGPROF every ms) made the game crash while loading, in guest code reading
+    // through bad pointers - 3 of 3 runs; not sampled, or the sampler off, 0 of 3 (2026-12-05, 01.24-01.26; cause not
+    // found). SAVAGEWIND_PS4_SAMPLE_TXW=1 samples it anyway.
+    if (!strcmp(name, "txw") && !(getenv("SAVAGEWIND_PS4_SAMPLE_TXW") && atoi(getenv("SAVAGEWIND_PS4_SAMPLE_TXW")) > 0)) return;
     ps4_sampler_start();  // (once)
     ps4_sampler_register_thread(strdup(name));  // (kept: the sampler holds the pointer)
 }

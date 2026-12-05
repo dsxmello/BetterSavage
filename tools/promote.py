@@ -38,6 +38,16 @@ def regs(*ranges):
 ABI_IN = regs((0, 8), (18, 31))
 ABI_OUT = regs((0, 7), (18, 29), (31, 31))
 SCRATCH = regs((9, 17), (32, 32))  # (the temporaries and the flags: never arguments or results)
+# The callee-saved registers a call to a compiled function (abi, analyze) leaves alone: by the convention it doesn't read
+# them as arguments and hands them back as they were, so they stay in the caller's locals across the call - not stored
+# before it, not loaded after (only saved and restored by the callee: its stack slots may then hold an older value,
+# which only an unwinder would read). Tail calls and returns still store them: *c keeps what the caller's caller left.
+# SW_PROMOTE_NO_CS=1: off.
+CS = 0 if os.environ.get('SW_PROMOTE_NO_CS') else regs((19, 29 if os.environ.get('SW_PROMOTE_CS_FP') else 28))
+# (calls to code outside the module and indirect ones: function entries, the convention holds there too)
+UCALL_IN, UCALL_OUT = ABI_IN & ~CS, ABI_OUT & ~CS
+# sp after a call: as it was (the convention), not loaded back
+NO_RELOAD = 0 if os.environ.get('SW_PROMOTE_NO_CS') else 1 << SP
 SVC_IN = regs((0, 8))  # (runtime/kernel.c: system calls take x0..x7 and return in x0..x7)
 SVC_OUT = regs((0, 7))
 
@@ -183,7 +193,7 @@ def build(m, entry, end, tables):
                 f.calls.add(t)
                 f.bnd[i] = ('call', t)
             else:
-                f.bnd[i] = ('ucall', ABI_IN, ABI_OUT)
+                f.bnd[i] = ('ucall', UCALL_IN, UCALL_OUT)
             f.succ[i] = nxt
             wr |= X30
             f.wrs[i] = X30
@@ -192,7 +202,7 @@ def build(m, entry, end, tables):
                 return None  # (a call as the last instruction: leave such odd code alone)
         elif k == 'blr':
             u = scan(ins.target)[0]
-            f.use[i], f.succ[i], f.bnd[i] = u, nxt, ('ucall', ABI_IN, ABI_OUT)
+            f.use[i], f.succ[i], f.bnd[i] = u, nxt, ('ucall', UCALL_IN, UCALL_OUT)
             wr |= X30
             f.wrs[i] = X30
             ref |= u | X30
@@ -383,11 +393,12 @@ def analyze(m, entries, hle, log):
                     k = b[0]
                     if k == 'call':
                         t = b[1]
-                        want = lo & ~SCRATCH if t in abi else lo
+                        cs = CS if t in abi else 0
+                        want = lo & ~SCRATCH & ~cs if t in abi else lo
                         if want & ~OUT.get(t, ALL):
                             OUT[t] = OUT.get(t, 0) | want
                             requeue(t)
-                        v = f.use[i] | ((li_of(t) | (lo & ~OUT.get(t, ALL))) & ~X30)
+                        v = f.use[i] | (((li_of(t) & ~cs) | (lo & ~(OUT.get(t, ALL) & ~cs))) & ~X30)
                     elif k == 'ucall':
                         v = f.use[i] | ((b[1] | (lo & ~b[2])) & ~X30)
                     else:
@@ -453,8 +464,8 @@ def analyze(m, entries, hle, log):
             i = work2.pop()
             d = din[i] | f.wrs[i] | (f.vwrs[i] & vr) << 33
             b = f.bnd[i]
-            if b is not None and b[0] == 'call':
-                d &= ~((OUT.get(b[1], ALL) & f.ref) | (V_RES & vr) << 33)
+            if b is not None and b[0] == 'call':  # (the callee-saved ones of a compiled callee: as they were, see CS)
+                d &= ~((OUT.get(b[1], ALL) & ~(CS if b[1] in abi else 0) & f.ref) | (V_RES & vr) << 33)
             elif b is not None and b[0] == 'ucall':
                 d &= ~((b[2] & f.ref) | ((V_RES & vr) << 33 if b[1] != SVC_IN else 0))
             for t in f.succ[i]:
@@ -463,6 +474,7 @@ def analyze(m, entries, hle, log):
                     work2.append(t)
         f.din = [x if x is not None else 0 for x in din]
     n_li = sum(1 for a in fns if li_of(a) & SCRATCH)
+    m.promo_abi = abi  # (gen.py: calls to these leave CS alone)
     m.promo_leftover = [a for a in fns if a in abi and LI[a] & SCRATCH]  # (compiled functions reading leftovers)
     n_out = sum(1 for a in fns if OUT[a] & SCRATCH)
     log(f'promote: {len(fns)} of {len(entries)} functions promoted ({len(abi)} compiled functions), {rounds} '

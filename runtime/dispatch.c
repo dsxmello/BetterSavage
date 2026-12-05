@@ -155,19 +155,27 @@ GuestFn dispatch_lookup(uint64_t addr) {
 __thread RtDcacheEnt rt_dcache[DCACHE];
 #define dcache rt_dcache
 
+// (HLE functions and overrides are host functions in the C convention: called through these, which find them by pc)
+static SW_GUEST_CC void hle_tramp(Cpu *c) { hle_slots[(c->pc - HLE_BASE) / 16].fn(c); }
+static SW_GUEST_CC void hle_unimpl_tramp(Cpu *c) { hle_unimplemented(c); }
+static SW_GUEST_CC void override_tramp(Cpu *c) {
+    for (int i = 0; i < override_count; i++)
+        if (overrides[i].addr == c->pc) { overrides[i].fn(c); return; }
+}
+
 static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
         rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            if (hle_slots[i].fn) return hle_tramp;
             unimpl_pc = pc;
-            return hle_unimplemented;
+            return hle_unimpl_tramp;
         }
     }
     for (int i = 0; i < override_count; i++)
-        if (overrides[i].addr == pc) return overrides[i].fn;
+        if (overrides[i].addr == pc) return override_tramp;
     GuestFn f = dispatch_lookup(pc);
     if (!f) {
         uint64_t off;
@@ -181,7 +189,7 @@ static GuestFn dispatch_slow(Cpu *c) {
 }
 
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
-void rt_dispatch(Cpu *c) {
+SW_GUEST_CC void rt_dispatch(Cpu *c) {
     KThread *t = c->thread;  // (a better thread waiting for this one's core gets it: kernel.c kernel_preempt)
     if (t && t->core_held >= 0 && __builtin_expect(g_core_best_wait[t->core_held] < t->prio, 0)) kernel_preempt(t);
     unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);

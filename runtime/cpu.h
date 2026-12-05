@@ -30,10 +30,19 @@ _Static_assert(offsetof(Cpu, fpcr) == 320, "fpcr");
 _Static_assert(offsetof(Cpu, fpsr) == 328, "fpsr");
 _Static_assert(offsetof(Cpu, v) == 512, "v");
 
-typedef void (*GuestFn)(Cpu *);
+// The recompiled functions' convention (and rt_dispatch's, which they tail-call and which tail-calls them): x86-64
+// preserve_none, the callee saves no host register. The game makes millions of calls a second to small functions, and
+// each pushes and pops the six the C convention has it keep. Measured on the PC (2026-12-04): pushes -73%, the game
+// code's cycles per frame the same (the callers spill instead), so off: SW_GUEST_PRESERVE_NONE=1 turns it on.
+#if defined(__x86_64__) && defined(SW_GUEST_PRESERVE_NONE)
+#define SW_GUEST_CC __attribute__((preserve_none))
+#else
+#define SW_GUEST_CC
+#endif
+typedef void (SW_GUEST_CC *GuestFn)(Cpu *);
 
 // ---- runtime services (runtime/*.c)
-void rt_dispatch(Cpu *c);                 // call function at c->pc
+SW_GUEST_CC void rt_dispatch(Cpu *c);     // call function at c->pc
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc);
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) __attribute__((noreturn));
 void rt_udf(Cpu *c, uint64_t pc) __attribute__((noreturn));
@@ -119,8 +128,8 @@ EXCL(64, uint64_t)
 // thread's cache (runtime/dispatch.c) and calls it itself; rt_dispatch on a miss, or with a better thread waiting
 // for this one's core (its preemption point). One indirect branch per site instead of the one in rt_dispatch that
 // every indirect call of the game went through, which the CPU could hardly ever predict.
-void rt_dispatch(Cpu *c);
-typedef struct { uint64_t addr; void (*fn)(Cpu *); } RtDcacheEnt;
+SW_GUEST_CC void rt_dispatch(Cpu *c);
+typedef struct { uint64_t addr; GuestFn fn; } RtDcacheEnt;
 #define RT_DCACHE 4096
 #ifdef SW_INLINE_DISPATCH
 extern __thread RtDcacheEnt rt_dcache[RT_DCACHE] __attribute__((tls_model("initial-exec")));  // (simd_softfma.h)

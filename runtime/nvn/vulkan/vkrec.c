@@ -35,16 +35,32 @@ enum {
 };
 typedef struct { uint32_t op, size; } Hdr;  // size: the whole entry, a multiple of 16
 
-static uint8_t *ring;
-static _Atomic uint64_t r_head, r_tail;  // bytes put / run (never wrap: the position is % RING)
-static uint64_t put_at;                  // (producer) the entry being written ends here once committed
+// A ring per recording thread (the queue thread's, 0; the translation worker's, 1: vr_use_ring), each run in its own
+// order by this thread; the thread putting commands reaches its own through r_cur.
+#define NRINGS 2
+typedef struct {
+    uint8_t *buf;
+    _Atomic uint64_t head, tail;  // bytes put / run (never wrap: the position is % RING)
+    uint64_t put_at;              // (producer) the entry being written ends here once committed
+    _Atomic uint64_t slept_at;    // (consumer) where it caught up when it went to sleep
+} VrRing;
+static VrRing rings[NRINGS];
+static _Thread_local VrRing *r_cur __attribute__((tls_model("initial-exec"))) = &rings[0];
+#define ring (r_cur->buf)
+#define r_head (r_cur->head)
+#define r_tail (r_cur->tail)
+#define put_at (r_cur->put_at)
+#define r_slept_at (r_cur->slept_at)
 static atomic_bool r_sleeping, r_waiting;
 static pthread_mutex_t r_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t r_work = PTHREAD_COND_INITIALIZER, r_done = PTHREAD_COND_INITIALIZER;
 static int r_on = -1;
+static int rc_mode;  // SAVAGEWIND_VK_REC_CHECK: 1 checked by vkrec, 2 by the thread putting the command (its backtrace)
+static _Thread_local Hdr *r_last;
+static pthread_mutex_t rc_mu = PTHREAD_MUTEX_INITIALIZER;
+static void cb_check(int k, uint32_t op, void *p);
 
 static void *rec_thread(void *arg);
-static _Atomic uint64_t r_slept_at;  // (consumer) where it caught up when it went to sleep
 static void wake(void) {  // (the consumer sleeps once it has caught up and found nothing for a while)
     if (!atomic_load(&r_sleeping)) return;
     pthread_mutex_lock(&r_lock);
@@ -60,10 +76,11 @@ bool vr_enabled(void) {
         r_on = 0;
 #endif
         if (getenv("SAVAGEWIND_VK_REC")) r_on = atoi(getenv("SAVAGEWIND_VK_REC")) != 0;
+        if (getenv("SAVAGEWIND_VK_REC_CHECK")) rc_mode = atoi(getenv("SAVAGEWIND_VK_REC_CHECK"));
         if (r_on) {
-            ring = aligned_alloc(64, RING);
+            rings[0].buf = aligned_alloc(64, RING);
             pthread_t t;
-            if (!ring || pthread_create(&t, NULL, rec_thread, NULL) != 0) r_on = 0;
+            if (!rings[0].buf || pthread_create(&t, NULL, rec_thread, NULL) != 0) r_on = 0;
         }
         LOG("[vk] commands recorded %s\n", r_on ? "on a thread of their own" : "by the translating thread");
     }
@@ -117,6 +134,7 @@ static void *rec_begin(uint32_t op, size_t n) {
     wait_room(size);
     Hdr *h = (Hdr *)(ring + pos);
     *h = (Hdr){op, size};
+    r_last = h;
     put_at += size;
     return h + 1;
 }
@@ -124,6 +142,7 @@ static void *rec_begin(uint32_t op, size_t n) {
 // it spun between them, ~half of its time on the PS4 (a core the game's threads could use).
 #define WAKE_BYTES (16u << 10)
 static void rec_commit(void) {
+    if (rc_mode == 2) { pthread_mutex_lock(&rc_mu); cb_check((int)(r_cur - rings), r_last->op, r_last + 1); pthread_mutex_unlock(&rc_mu); }
     atomic_store(&r_head, put_at);  // (seq_cst: against the consumer's going to sleep)
     if (atomic_load(&r_sleeping) && put_at - atomic_load_explicit(&r_slept_at, memory_order_relaxed) >= WAKE_BYTES) wake();
 }
@@ -624,45 +643,100 @@ static void run(uint32_t op, void *p) {
     }
 }
 
+// (SAVAGEWIND_VK_REC_CHECK=1) each command buffer's state as this thread runs its commands: the split's 01.21 crash
+// was a vkEndCommandBuffer of a buffer already ended (RADV's finalize clears ib_buffer). Fatal at the first command
+// out of order, naming the ring (0 the queue thread's, 1 the worker's) that put it and the one that last changed it.
+typedef struct { VkCommandBuffer cb; uint8_t state, rk; uint64_t at; } CbState;  // state: 1 recording, 2 ended
+static CbState cb_tab[1024];
+static uint64_t cb_n;
+static void cb_check(int k, uint32_t op, void *p) {
+    static const char *names[] = {"?", "recording", "ended"};
+    cb_n++;
+    if (op == OP_UpdateDescriptorSets) return;
+    if (op == OP_QueueSubmit2) {
+        QueueSubmit2A *a = p;
+        for (uint32_t i = 0; i < a->ncb; i++) {
+            VkCommandBuffer cb = a->cbs[i].commandBuffer;
+            for (uint32_t h = (uint32_t)((uintptr_t)cb >> 4) & 1023;; h = (h + 1) & 1023)
+                if (cb_tab[h].cb == cb || !cb_tab[h].cb) {
+                    if (cb_tab[h].state != 2)
+                        FATAL("[vk] vkrec check: ring %d submits %p (%s, ring %d, entry %llu of %llu)\n", k, (void *)cb,
+                              names[cb_tab[h].state], cb_tab[h].rk, (unsigned long long)cb_tab[h].at, (unsigned long long)cb_n);
+                    break;
+                }
+        }
+        return;
+    }
+    VkCommandBuffer cb = *(VkCommandBuffer *)p;  // (every other command's arguments start with its buffer)
+    uint32_t h = (uint32_t)((uintptr_t)cb >> 4) & 1023;
+    while (cb_tab[h].cb && cb_tab[h].cb != cb) h = (h + 1) & 1023;  // shortcut: never removed, fine for a few hundred buffers
+    CbState *s = &cb_tab[h];
+    s->cb = cb;
+    uint8_t want = op == OP_BeginCommandBuffer ? 0 : 1;  // (Begin: any state but recording)
+    if (want ? s->state != 1 : s->state == 1)
+        FATAL("[vk] vkrec check: ring %d puts command %u on %p (%s since ring %d, entry %llu; now entry %llu)\n", k, op, (void *)cb,
+              names[s->state], s->rk, (unsigned long long)s->at, (unsigned long long)cb_n);
+    if (op == OP_BeginCommandBuffer || op == OP_EndCommandBuffer) s->state = op == OP_BeginCommandBuffer ? 1 : 2, s->rk = (uint8_t)k, s->at = cb_n;
+}
+
+// This thread's ring k gets the commands the calling thread puts from now on (1: the translation worker's). Its ring is
+// made at the first call; the thread's earlier commands must have been run (vr_sync) first.
+void vr_use_ring(int k) {
+    if (!vr_enabled() || k < 0 || k >= NRINGS) return;
+    if (!rings[k].buf) rings[k].buf = aligned_alloc(64, RING);
+    if (rings[k].buf) r_cur = &rings[k];
+}
+
 static void *rec_thread(void *arg) {
     (void)arg;
 #ifdef __ORBIS__
     ps4_profile_thread("vkrec");
 #endif
-    uint64_t t = 0;
+    uint64_t t[NRINGS] = {0};
+    const bool check = rc_mode == 1;
+    if (rc_mode) LOG("[vk] vkrec: command buffer states checked (%s)\n", check ? "by vkrec" : "as they are put");
     for (;;) {
-        uint64_t h = atomic_load_explicit(&r_head, memory_order_acquire);
-        if (t == h) {
-            if (atomic_load(&r_waiting)) {  // (vr_sync / wait_room: caught up)
-                pthread_mutex_lock(&r_lock);
-                pthread_cond_broadcast(&r_done);
-                pthread_mutex_unlock(&r_lock);
-            }
-            for (int i = 0; i < 200 && t == h; i++) {
-                cpu_relax();
-                h = atomic_load_explicit(&r_head, memory_order_acquire);
-            }
-            if (t == h) {
-                pthread_mutex_lock(&r_lock);
-                atomic_store_explicit(&r_slept_at, t, memory_order_relaxed);
-                atomic_store(&r_sleeping, true);
-                while ((h = atomic_load(&r_head)) == t) plat_cond_wait_ms(&r_work, &r_lock, 1);
-                atomic_store(&r_sleeping, false);
-                pthread_mutex_unlock(&r_lock);
-            }
-        }
-        while (t != h) {
-            Hdr *e = (Hdr *)(ring + t % RING);
-            if (e->op != OP_WRAP) run(e->op, e + 1);
-            t += e->size;
-            if ((t & 0xFFFF) < e->size || t == h) {  // (now and then, and at the end: room for the producer)
-                atomic_store(&r_tail, t);  // (seq_cst: against vr_sync's r_waiting, as rec_commit's r_head)
-                if (atomic_load(&r_waiting)) {
-                    pthread_mutex_lock(&r_lock);
-                    pthread_cond_broadcast(&r_done);
-                    pthread_mutex_unlock(&r_lock);
+        bool any = false;
+        for (int k = 0; k < NRINGS; k++) {
+            VrRing *R = &rings[k];
+            if (!R->buf) continue;
+            uint64_t h = atomic_load_explicit(&R->head, memory_order_acquire);
+            while (t[k] != h) {
+                any = true;
+                Hdr *e = (Hdr *)(R->buf + t[k] % RING);
+                if (e->op != OP_WRAP) {
+                    if (check) cb_check(k, e->op, e + 1);
+                    run(e->op, e + 1);
+                }
+                t[k] += e->size;
+                if ((t[k] & 0xFFFF) < e->size || t[k] == h) {  // (now and then, and at the end: room for the producer)
+                    atomic_store(&R->tail, t[k]);  // (seq_cst: against vr_sync's r_waiting, as rec_commit's head)
+                    if (atomic_load(&r_waiting)) {
+                        pthread_mutex_lock(&r_lock);
+                        pthread_cond_broadcast(&r_done);
+                        pthread_mutex_unlock(&r_lock);
+                    }
                 }
             }
+        }
+        if (any) continue;
+        // (caught up with every ring: tell the waiters, spin a little, then sleep until one gets work)
+        if (atomic_load(&r_waiting)) {  // (vr_sync / wait_room: caught up)
+            pthread_mutex_lock(&r_lock);
+            pthread_cond_broadcast(&r_done);
+            pthread_mutex_unlock(&r_lock);
+        }
+#define RINGS_IDLE() ({ bool idle_ = true; \
+        for (int k = 0; k < NRINGS; k++) if (rings[k].buf && atomic_load(&rings[k].head) != t[k]) idle_ = false; idle_; })
+        bool idle = true;
+        for (int i = 0; i < 200 && (idle = RINGS_IDLE()); i++) cpu_relax();
+        if (idle) {
+            pthread_mutex_lock(&r_lock);
+            for (int k = 0; k < NRINGS; k++) atomic_store_explicit(&rings[k].slept_at, t[k], memory_order_relaxed);
+            atomic_store(&r_sleeping, true);
+            while (RINGS_IDLE()) plat_cond_wait_ms(&r_work, &r_lock, 1);
+            atomic_store(&r_sleeping, false);
+            pthread_mutex_unlock(&r_lock);
         }
     }
     return NULL;

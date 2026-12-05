@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 
 extern "C" char __text_start[];  // defined by the OpenOrbis link.x at the start of .text
 extern "C" char __eh_frame_hdr_end[];  // link.x: end of the text/rodata/eh_frame segment
@@ -634,6 +635,9 @@ extern "C" double ps4_thread_cpu_seconds(int slot) {
 
 extern "C" void ps4_sampler_register_thread(const char* name) {
     ps4_watch_thread(name);
+    // (one at a time: two threads registering together could take the same slot)
+    static std::mutex s_register;
+    std::lock_guard<std::mutex> hold(s_register);
     const int index = g_thread_count.load();
     // (Savage Wind: the last 4 places stay for host threads made later, as vkrec: guest threads fill the rest)
     if (index >= kMaxThreads || (index >= kMaxThreads - 4 && name && !strncmp(name, "guest", 5)))
