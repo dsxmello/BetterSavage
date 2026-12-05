@@ -6936,7 +6936,12 @@ static int split_step(Tx *t, const CmdRec *r, int depth) {
     if (t->split) {
         if (!split_cut(t, r, depth)) return 0;
         if (t->split == 2 && t->ctx) {  // (the second worker at the first's cut: its part from here, to op_cut2)
-            if (r->op != CMD_SET_RENDER_TARGETS && r->op != CMD_DRAW_ARRAYS && r->op != CMD_DRAW_ELEMENTS) { t->halted = true; return 1; }
+            // (also past op_cut2 already: the queue thread's part starts at this same command - it journals no more, and
+            // this worker would wait for its next UpdateUniformBuffer forever: 01.37's loading hang with SPLIT_MIN=1000)
+            if ((r->op != CMD_SET_RENDER_TARGETS && r->op != CMD_DRAW_ARRAYS && r->op != CMD_DRAW_ELEMENTS) || t->op_n >= t->op_cut2) {
+                t->halted = true;
+                return 1;
+            }
             t->split = 1, t->op_cut = t->op_cut2;
             memset(snap_ok, 0, sizeof snap_ok);  // (snap_ok: this thread's context, t)  // (the first worker drew over what they copied)
             return 0;
