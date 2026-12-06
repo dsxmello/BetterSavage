@@ -96,8 +96,10 @@ set_source_files_properties(${SW}/runtime/nvn/smaa_data.c PROPERTIES OBJECT_DEPE
 set(SW_GEN_OPT "-O1" CACHE STRING "The game code's optimization flags")
 separate_arguments(_gen_opt UNIX_COMMAND "${SW_GEN_OPT}")
 # (SW_INLINE_DISPATCH, SW_NO_FNPROF: runtime/cpu.h)
+# (no frame pointer in the game code: rbp is one more register for it, 16 in all; the crash walk and the sampler bound
+# their frame-pointer walks by the stack, platform/ps4.c walk_frames)
 set(GENFLAGS ${_gen_opt} -DSW_INLINE_DISPATCH -DSW_NO_FNPROF -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -march=btver2
-    -fno-omit-frame-pointer)
+    -fomit-frame-pointer)
 set(GAMELIB_SRCS tools/gen.py tools/lifter.py tools/analyze.py tools/nso.py tools/passes.py tools/patches.py
     tools/simd_c.py tools/gamelib_entry.c runtime/hle/hle_symbols.txt runtime/cpu.h runtime/simd.h
     runtime/simd_fp.h runtime/simd_softfma.h runtime/gamelib.h tools/layout.py tools/game_sites.py tools/promote.py)

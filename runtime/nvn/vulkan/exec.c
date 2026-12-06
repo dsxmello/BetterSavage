@@ -3838,9 +3838,19 @@ static void ubo_wait_gpu(void) {  // (what was recorded runs and finishes before
     ubo_direct_used = false;
 }
 
+// SAVAGEWIND_SYNC_LAG 1/3: the game writes the next frame while the GPU still draws this one, so what it rewrites
+// every frame and the GPU reads in place came out half-new: the HUD's and menus' panes flashed over the whole screen.
+// Their draws (into the final image, pass_out: few a frame) copy vertices, indices and constant buffers instead.
+static inline bool lag_copy(void) {
+    static int lag = -1;
+    if (lag < 0) { extern int nvn_sync_lag(void); lag = nvn_sync_lag() == 1 || nvn_sync_lag() == 3; }
+    return lag && pass_out;
+}
+
 // A constant buffer read in place (ubo_direct_on), or false: copy it
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
-    if (!ubo_direct_on() || addr % g_vk.props.limits.minUniformBufferOffsetAlignment || uubs_overlaps(addr, addr + size))
+    if (!ubo_direct_on() || addr % g_vk.props.limits.minUniformBufferOffsetAlignment || uubs_overlaps(addr, addr + size)
+        || lag_copy())
         return false;
     VkBuffer b;
     VkDeviceSize off;
@@ -5400,7 +5410,7 @@ have_pipe:
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            if (iaddr % isz == 0 && !lag_copy() && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
@@ -5441,7 +5451,7 @@ have_pipe:
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
-            if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            if (v.addr && v.size && !lag_copy() && guest_direct(v.addr, v.size, &dbuf, &doff)) {
                 if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
                     vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
                     dc.vbuf[s] = dbuf; dc.voff[s] = doff;
@@ -7139,15 +7149,21 @@ static void exec_list(uint64_t handle, int depth) {
     TX_LOCAL();
     uint64_t p = handle, njump = 0;
     if (lst_on < 0) lst_on = getenv("SAVAGEWIND_VK_LIST_STATS") != NULL;
+    // SAVAGEWIND_VK_PREFETCH=0: without the prefetches below (PREFETCH is slow on the Jaguar, Agner Fog's manual 26.13;
+    // with them the records written on another cluster miss less: measure both)
+    static int pf = -1;
+    if (pf < 0) pf = getenv("SAVAGEWIND_VK_PREFETCH") ? atoi(getenv("SAVAGEWIND_VK_PREFETCH")) != 0 : 1;
     if (lst_on) lst_begin(depth);
     for (int guard = 0; guard < 10000000; guard++) {
         CmdRec *r = (CmdRec *)(uintptr_t)p;
         void *x = r->extra;
         // (the records were written by another core: the first touch of each one missed the cache)
-        __builtin_prefetch((const char *)r + 256);
-        __builtin_prefetch((const char *)r + 320);
-        __builtin_prefetch((const char *)r + 512);  // (a draw takes microseconds: further ahead, more of it hidden)
-        __builtin_prefetch((const char *)r + 640);
+        if (pf) {
+            __builtin_prefetch((const char *)r + 256);
+            __builtin_prefetch((const char *)r + 320);
+            __builtin_prefetch((const char *)r + 512);  // (a draw takes microseconds: further ahead, more of it hidden)
+            __builtin_prefetch((const char *)r + 640);
+        }
         if (__builtin_expect(g_tx->split | split_on > 0, 0)) {
             int m = split_step(g_tx, r, depth);
             if (m == 1) return;

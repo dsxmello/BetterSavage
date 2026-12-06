@@ -648,9 +648,10 @@ static void print_frame(int i, uint64_t pc) {
     else fprintf(stderr, "  #%-2d %016llx (eboot+%llx)\n", i, (unsigned long long)pc, (unsigned long long)(pc - 0x400000));
 }
 
-// Frame-pointer walk (the runtime and the game code are built with frame pointers: ps4/CMakeLists.txt).
-static void walk_frames(uint64_t fp, int first) {
-    for (int i = first; i < 64 && fp && !(fp & 7); i++) {
+// Frame-pointer walk (the runtime is built with frame pointers: ps4/CMakeLists.txt; the game code not, so rbp there
+// can hold anything: only frames between sp and 64 MB above it are read, as the sampler's sysCaller does).
+static void walk_frames(uint64_t fp, uint64_t sp, int first) {
+    for (int i = first; i < 64 && fp >= sp && fp - sp < (64ull << 20) && !(fp & 7); i++) {
         uint64_t *f = (uint64_t *)(uintptr_t)fp;
         uint64_t next = f[0], ret = f[1];
         if (!ret) break;
@@ -660,7 +661,7 @@ static void walk_frames(uint64_t fp, int first) {
     }
 }
 
-void plat_print_backtrace(void) { walk_frames((uint64_t)(uintptr_t)__builtin_frame_address(0), 0); }
+void plat_print_backtrace(void) { uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0); walk_frames(fp, fp, 0); }
 
 // A fatal error: the details are in the log; leave through the system (an abort shows the console's crash report and
 // keeps the title from closing cleanly).
@@ -699,7 +700,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     fprintf(stderr, "[plat] fault at %llx, pc %llx (eboot+%llx), %llu MB of guest memory backed\n",
             (unsigned long long)fa, (unsigned long long)pc, (unsigned long long)(pc - 0x400000),
             (unsigned long long)(atomic_load(&g_backed) >> 20));
-    walk_frames(mc->rbp, 1);
+    walk_frames(mc->rbp, sp, 1);
     rt_fault_report(what, fa, pc, lr);
 }
 
