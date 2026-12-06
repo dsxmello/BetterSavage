@@ -1725,8 +1725,8 @@ static void pass_size(int *w, int *h) {
     for (int i = 0; i < st.rt.ncolor && !*w; i++)
         if (st.rt.color[i]) { *w = (int)st.rt.color[i]->width; *h = (int)st.rt.color[i]->height; }
     if (!*w && st.rt.depth) { *w = (int)st.rt.depth->width; *h = (int)st.rt.depth->height; }
-    *w = (int)lroundf(*w * pass_sx);
-    *h = (int)lroundf(*h * pass_sy);
+    *w = (int)(*w * pass_sx + 0.5f);  // (lroundf for these sizes, >= 0, without the libm call: ~0.8% of the queue thread)
+    *h = (int)(*h * pass_sy + 0.5f);
 }
 
 static VkRect2D scissor_rect(void) {
@@ -6814,7 +6814,7 @@ static struct { SplitCall stk[9]; const CmdRec *at; int depth; uint64_t op_n; } 
 static _Atomic unsigned split_go;  // (split_decide) a part for the workers
 static uint64_t split_handle;
 static _Atomic int split_left;  // (split_decide) the workers whose part has not ended yet
-static uint64_t split_done_k[3];  // (when each worker returned)
+static uint64_t split_done_k[3], split_go_ns;  // (when each worker returned; when the queue thread handed over)
 static pthread_mutex_t split_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t split_cv = PTHREAD_COND_INITIALIZER;
 #define SPLIT_UUB 8192
@@ -6977,7 +6977,18 @@ static void split_join_(int why) {  // (the queue thread)
     // each worker's share: less when this thread waited for it, more when it sat idle (~0.2 ms either way: even) - not
     // after an order point that came early (a quarter of the stretch or less): the share had nothing to do with it
     bool early = why == 2 && (g_tx->op_n - arm_a0) * 4 <= arm_g1 - arm_a0;
-    for (int k = 1; was_split && !early && k <= split_nw; k++) {
+    // One worker: the share that would have made both end together, from how long each took per share (the worker
+    // its part, this thread its own after the hand-over, its reading of the worker's part included), half way there
+    // each time (0.01 a join followed the draws moving between frames too slowly: both waited ~2 ms a frame, 01.47).
+    // SAVAGEWIND_VK_SPLIT_STEP=1: the old 0.01 steps.
+    static int step = -1;
+    if (step < 0) step = getenv("SAVAGEWIND_VK_SPLIT_STEP") && atoi(getenv("SAVAGEWIND_VK_SPLIT_STEP")) > 0;
+    if (was_split && !early && split_nw == 1 && !step && split_done_k[1] > split_go_ns && t0 > split_go_ns) {
+        double f = split_frac, a = (double)(split_done_k[1] - split_go_ns) / f, b = (double)(t0 - split_go_ns) / (1 - f);
+        f += 0.5 * (b / (a + b) - f);
+        split_frac = f < 0.01 ? 0.01 : f > 0.85 ? 0.85 : f;
+    }
+    for (int k = 1; was_split && !early && (step || split_nw > 1) && k <= split_nw; k++) {
         double *f = k == 1 ? &split_frac : &split_frac2;
         int64_t late = (int64_t)(split_done_k[k] - t0);
         if (late > 200000) *f -= 0.01;
@@ -7000,6 +7011,7 @@ static void split_decide(Tx *q) {
     bool go = !(oq_counting && oq_nrun < OQ_RUN && oq_on()) && !chunk_hold;  // (queries being measured: in order)
     if (go) {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);  // (this thread's work so far goes first)
+        split_go_ns = SDL_GetTicksNS();
         tx_split_init(&tx_w, q);
         uint64_t c = q->op_n, g1 = q->op_a0 > c ? q->op_a0 : c;  // (op_a0 here: the stretch's end)
         tx_w.op_cut = q->op_cut = c + 1 + (uint64_t)(split_frac * (double)(g1 - c));

@@ -203,7 +203,10 @@ static pthread_once_t g_cores_once = PTHREAD_ONCE_INIT;
 static void cores_init(void) {
     const char *e = getenv("SAVAGEWIND_CORES");
 #ifdef __ORBIS__
-    int def = 2;  // (open world, PS4: 27.9 fps against 23.7 with a token per core, 28.2 with none)
+    // (a token per core: with none (0), or one per core and priority (2), threads Horizon keeps apart ran together
+    // and loading crashed on corrupt game data - BYML offsets, pointers with bit 50 set - in nearly every load with the
+    // split worker, 2026-12-06; with 1, 0 of 3. Open world: 34.5 fps against ~39 with none)
+    int def = 1;
 #else
     int def = 1;
 #endif
