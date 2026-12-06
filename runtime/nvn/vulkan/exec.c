@@ -6779,14 +6779,14 @@ static double split_fr[16 * SPLIT_NS], split_fr2[16 * SPLIT_NS];  // (0: not set
 #define split_frac split_fr[(split_k & 15) * SPLIT_NS + split_j]  // (one per stretch of each list: their draws crowd different places)
 #define split_frac2 split_fr2[(split_k & 15) * SPLIT_NS + split_j]  // (the second worker's, after the first's)
 static int split_nw = 1;  // workers: SAVAGEWIND_VK_SPLIT_W2=1, a second (tx_w2: reads the first's part, translates the next)
-static struct { uint64_t a0, g1; int ko; } split_gap[16][SPLIT_NS];  // lists by their place in the frame: the stretches last time
+static struct { uint64_t a0, g1; int ko, ks; } split_gap[16][SPLIT_NS];  // (ks: short gaps since the ko-th long one)  // lists by their place in the frame: the stretches last time
 // (ko: how many gaps of SPLIT_GAP commands or more between order points come before the stretch - positions move by
 // thousands of commands from frame to frame, and the number of order points too (a run of dispatches, 10-12): by
 // position, the 1st stretch's end came ~2000 early and the next one's start late, ~700 draws a frame the queue thread's
 // alone. Armed once as many gaps were passed - early, in a run of dispatches, it waits for the next draw - its end
 // guessed from last time's length)
 #define SPLIT_GAP 300
-static int sj_ngap;  // (this list's gaps of SPLIT_GAP or more so far)
+static int sj_ngap, sj_nsmall;  // (this list's gaps of SPLIT_GAP or more so far; shorter ones since the last of those)
 static uint64_t sj_last;  // (where the current gap started)
 static uint64_t arm_a0, arm_g1;
 static int split_ng[16], split_j;  // (how many; the one being translated)
@@ -6964,8 +6964,10 @@ static void split_join_(int why) {  // (the queue thread)
     SPLIT_TRACE("[trace] join why %d at %llu (j %d, busy %d)\n", why, (unsigned long long)g_tx->op_n, split_j, was_split);
     split_done_ns = split_done_k[1];
     if (was_done) split_ns[2] += t0 - split_done_ns;
-    // each worker's share: less when this thread waited for it, more when it sat idle (~0.2 ms either way: even)
-    for (int k = 1; was_split && k <= split_nw; k++) {
+    // each worker's share: less when this thread waited for it, more when it sat idle (~0.2 ms either way: even) - not
+    // after an order point that came early (a quarter of the stretch or less): the share had nothing to do with it
+    bool early = why == 2 && (g_tx->op_n - arm_a0) * 4 <= arm_g1 - arm_a0;
+    for (int k = 1; was_split && !early && k <= split_nw; k++) {
         double *f = k == 1 ? &split_frac : &split_frac2;
         int64_t late = (int64_t)(split_done_k[k] - t0);
         if (late > 200000) *f -= 0.01;
@@ -7041,7 +7043,8 @@ static int split_step(Tx *t, const CmdRec *r, int depth) {
     if (t->ctx) return 0;
     if (split_order_op(r->op) && sj_nord < 256) sj_ordop[sj_nord] = (uint8_t)r->op, sj_ord[sj_nord++] = t->op_n;
     if (split_order_op(r->op)) {
-        if (t->op_n >= sj_last + SPLIT_GAP) sj_ngap++;
+        if (t->op_n >= sj_last + SPLIT_GAP) sj_ngap++, sj_nsmall = 0;
+        else sj_nsmall++;
         sj_last = t->op_n + 1;
         if (!split_busy && !split_pending && split_multi) split_try_arm(t->op_n + 1);  // (none split here)
     }
@@ -7074,7 +7077,7 @@ static void split_start(uint64_t handle) {
         }
         LOG("[vk] split: stretches of %d commands or more translated by %d threads: %s (test %d)\n", split_min, split_nw + 1, split_on ? "on" : "off", split_test);
     }
-    sj_nord = 0, sj_ngap = 0, sj_last = 0;
+    sj_nord = 0, sj_ngap = 0, sj_nsmall = 0, sj_last = 0;
     if (dry_prof < 0) dry_prof = getenv("SAVAGEWIND_VK_DRY_PROF") && atoi(getenv("SAVAGEWIND_VK_DRY_PROF")) > 0;
     if (dry_prof > 0) { dry_op = -1; if (++dry_lists >= 600) dry_log(), dry_lists = 0; }
     if (!split_on) return;
@@ -7090,9 +7093,14 @@ static void split_start(uint64_t handle) {
 // here last time, if any: armed
 static void split_try_arm(uint64_t a0) {
     if (split_k >= 16) return;
-    int ko = sj_ngap;
-    while (split_j < split_ng[split_k] && split_gap[split_k][split_j].ko < ko) split_j++;  // (missed: fewer order points)
-    if (split_j >= split_ng[split_k] || split_gap[split_k][split_j].ko != ko) return;
+    // (by long gaps and the short ones since: in a run of dispatches 50 commands apart before a long stretch, each
+    // order point of the run matched the stretch by its long gaps alone - armed, the queue thread waited for the worker
+    // at the next one, 15 commands on, and the worker's share fell for it: 0.29, the stretch's ~70% on this thread)
+    int ko = sj_ngap, ks = sj_nsmall;
+    #define GAP_BEFORE(g) ((g).ko < ko || ((g).ko == ko && (g).ks < ks))
+    while (split_j < split_ng[split_k] && GAP_BEFORE(split_gap[split_k][split_j])) split_j++;  // (missed: fewer order points)
+    #undef GAP_BEFORE
+    if (split_j >= split_ng[split_k] || split_gap[split_k][split_j].ko != ko || split_gap[split_k][split_j].ks != ks) return;
     arm_a0 = a0, arm_g1 = a0 + (split_gap[split_k][split_j].g1 - split_gap[split_k][split_j].a0);
     split_arm();
 }
@@ -7115,11 +7123,13 @@ static void split_end(uint64_t handle) {
     }
     if (split_on <= 0 || split_k >= 16) return;
     uint64_t prev = 0, total = g_tx->op_n;
-    int n = 0, gaps = 0;
+    int n = 0, gaps = 0, small = 0;
     for (int i = 0; i <= sj_nord && n < SPLIT_NS; i++) {
         uint64_t next = i < sj_nord ? sj_ord[i] : total;
-        if (next >= prev + (uint64_t)split_min) split_gap[split_k][n].a0 = prev, split_gap[split_k][n].g1 = next, split_gap[split_k][n].ko = gaps, n++;
-        if (next >= prev + SPLIT_GAP) gaps++;
+        if (next >= prev + (uint64_t)split_min)
+            split_gap[split_k][n].a0 = prev, split_gap[split_k][n].g1 = next, split_gap[split_k][n].ko = gaps, split_gap[split_k][n].ks = small, n++;
+        if (next >= prev + SPLIT_GAP) gaps++, small = 0;
+        else small++;
         prev = next + 1;
     }
     split_ng[split_k] = n;
