@@ -141,7 +141,7 @@ static pthread_cond_t g_nothread_cond = PTHREAD_COND_INITIALIZER;
 // number, then first come); a thread that sees a better one waiting for its core at a syscall gives it up.
 // Generated code has no preemption points of its own, so a long stretch without syscalls keeps the core.
 // SAVAGEWIND_CORES=0 lets every thread run at once, as before.
-// SAVAGEWIND_CORES=2 (the PS4's default; =1 the per-core tokens): a token per core and priority instead. Only threads of one core and one priority take turns as
+// SAVAGEWIND_CORES=2 (the PS4's default until 01.50; =1 the per-core tokens): a token per core and priority instead. Only threads of one core and one priority take turns as
 // on the console; a better thread may run beside a worse one of its core. On Horizon a better thread preempts a worse
 // one anywhere (woken from another core, a timer), so a game can't rely on excluding it without a lock; equal
 // priorities never interleave but at a block or yield, which this keeps. (CORES=0 was +5.8% in the PS4 open world:

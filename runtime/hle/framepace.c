@@ -203,6 +203,7 @@ float rt_gui_speed(float game) {
 static void clock_probe(uint64_t vfr);
 static void log_screens(void);
 
+uint64_t g_stage_load_ns;  // (when the loading screen was last seen up)
 void rt_vfr_update(uint64_t vfr) {
     extern bool nvn_timeline(void);
     if (nvn_timeline()) LOG("[tl] %.3f %x vfr\n", plat_now_ns() / 1e6, kernel_current_thread_handle());
@@ -210,6 +211,12 @@ void rt_vfr_update(uint64_t vfr) {
     g_fs_vfr = plat_now_ns();
     clock_probe(vfr);
     log_screens();
+    {   // (the split worker stays off while a stage loads and a while after: nvn/vulkan/exec.c split_try_arm)
+        static bool was;
+        bool ld = screen_up(0x55);  // (the loading screen: from the load's start to just after play resumes)
+        if (ld) __atomic_store_n(&g_stage_load_ns, plat_now_ns(), __ATOMIC_RELAXED);
+        if (ld != was) LOG("[framepace] loading screen %s\n", ld ? "up" : "gone"), was = ld;
+    }
     if (!framepace_on()) return;
     static uint64_t last_t;
     static double real, given;  // seconds of real time and of game time handed out (only their gap matters)

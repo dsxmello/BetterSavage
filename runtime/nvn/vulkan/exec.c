@@ -7115,6 +7115,14 @@ static void split_start(uint64_t handle) {
 // here last time, if any: armed
 static void split_try_arm(uint64_t a0) {
     if (split_k >= 16) return;
+    // (no worker while a stage loads and for SAVAGEWIND_VK_SPLIT_LOAD_HOLD seconds after, default 20: the loading
+    // crash - corrupt game data right after a load - came only with the worker translating, 2026-12-06)
+    extern uint64_t g_stage_load_ns;
+    static uint64_t hold = ~0ull;
+    if (hold == ~0ull) hold = (uint64_t)((getenv("SAVAGEWIND_VK_SPLIT_LOAD_HOLD") ? atof(getenv("SAVAGEWIND_VK_SPLIT_LOAD_HOLD")) : 20) * 1e9);
+    uint64_t ld = __atomic_load_n(&g_stage_load_ns, __ATOMIC_RELAXED);
+    extern uint64_t plat_now_ns(void);
+    if (hold && (!ld || plat_now_ns() - ld < hold)) return;  // (also before the first load: title, menus; framepace.c's clock)
     // (by long gaps and the short ones since: in a run of dispatches 50 commands apart before a long stretch, each
     // order point of the run matched the stretch by its long gaps alone - armed, the queue thread waited for the worker
     // at the next one, 15 commands on, and the worker's share fell for it: 0.29, the stretch's ~70% on this thread)
