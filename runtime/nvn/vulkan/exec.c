@@ -63,6 +63,11 @@ typedef struct {
     uint64_t copy_row_stride, copy_image_stride;
 } NvnState;
 typedef struct { NvnTexture *key; TexBackend copy; } Snap;
+// Counters written at every draw, set or transient allocation, one block per translation context (Tx): the queue
+// thread and the split worker incremented the same globals, packed into a few cache lines that went back and forth
+// between their cores thousands of times a frame (on the PS4 across its two core clusters). The workers' are added to
+// the queue thread's at each join (tx_stats_fold), where the stats and the submission count read them.
+enum { SC_DRAWS, SC_SKIPPED, SC_PASSES, SC_DISPATCHES, SC_FEEDBACK_COPIES, SC_GW_WAITS, SC_GW_HOLDS, SC_UUB, SC_UUB_SAME, SC_GCOPY_HIT, SC_GCOPY_MISS, SC_GCOPY_BYTES, SC_FEEDBACK_LIVE, SC_FEEDBACK_LOOPS, SC_FEEDBACK_BARRIERS, SC_UPLOAD_BYTES, SC_SETS, SC_SETS_REUSED, SC_BUILD_WAITS, SC_GCOPY_DELTA, SC_GCOPY_DELTA_BYTES, SC_HASH_SYNC, SC_HASH_RB, SC_CUM_DRAWS, SC_N };
 typedef struct Tx {
     NvnState st;
     bool pass_ds_written;         // a draw of the current pass wrote depth or stencil
@@ -138,10 +143,13 @@ typedef struct Tx {
     uint64_t op_n, op_cut, op_a0, op_cut2;  // (op_cut2: the second worker's part ends there; it reads up to op_cut)
     int split;  // 3: the worker walking the list to where its part starts (split_step)
     bool halted;
+    uint64_t sc[SC_N];  // (the stat_* macros)
+    uint64_t sdraws[4];  // (split_draws)
+    uint32_t chunk_n;  // (chunk_draws)
 } Tx;
 static Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static uint64_t split_why[4][2];  // split_join_ by reason (submit, journal commit, order point, list end): joins, ns
-static uint64_t split_draws[4];  // (draw_) by the queue thread, by the split worker, the queue beside it, the second worker
+#define split_draws (g_tx->sdraws)  // (draw_) by the queue thread, by the split worker, the queue beside it, the second worker
 static Tx tx_w = {.ctx = 1, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
                   .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static Tx tx_w2 = {.ctx = 2, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
@@ -217,20 +225,42 @@ static inline __attribute__((always_inline)) void *tx_mem_(Tx *tx, int i, size_t
 #define uub_serial (g_tx->uub_serial)
 
 
-static uint64_t stat_build_waits;  // draws that waited for their pipeline (draw_must_happen)
-static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
-static uint64_t stat_gw_waits, stat_gw_holds;  // draws / dispatches that waited for a storing shader; lists held (gw_check)
-static uint64_t stat_uub, stat_uub_same, stat_gcopy_hit, stat_gcopy_miss, stat_gcopy_bytes;  // UpdateUniformBuffer; guest_copy cache
-static uint64_t stat_feedback_live;  // depth attachments sampled as they are (read-only feedback, no copy)
-static uint64_t stat_feedback_loops, stat_feedback_barriers;  // draws sampling a target they write, in a feedback loop
-static uint64_t stat_upload_bytes;
-static uint64_t stat_sets, stat_sets_reused;  // descriptor sets asked for / shared with an identical one
+// (stat_build_waits: draws that waited for their pipeline (draw_must_happen); gw_waits / gw_holds: draws / dispatches that
+// waited for a storing shader, lists held (gw_check); uub, gcopy_*: UpdateUniformBuffer, guest_copy cache; feedback_live:
+// depth attachments sampled as they are; feedback_loops / barriers: draws sampling a target they write; sets / reused:
+// descriptor sets asked for / shared with an identical one)
+#define stat_draws (g_tx->sc[SC_DRAWS])
+#define stat_skipped (g_tx->sc[SC_SKIPPED])
+#define stat_passes (g_tx->sc[SC_PASSES])
+#define stat_dispatches (g_tx->sc[SC_DISPATCHES])
+#define stat_feedback_copies (g_tx->sc[SC_FEEDBACK_COPIES])
+#define stat_gw_waits (g_tx->sc[SC_GW_WAITS])
+#define stat_gw_holds (g_tx->sc[SC_GW_HOLDS])
+#define stat_uub (g_tx->sc[SC_UUB])
+#define stat_uub_same (g_tx->sc[SC_UUB_SAME])
+#define stat_gcopy_hit (g_tx->sc[SC_GCOPY_HIT])
+#define stat_gcopy_miss (g_tx->sc[SC_GCOPY_MISS])
+#define stat_gcopy_bytes (g_tx->sc[SC_GCOPY_BYTES])
+#define stat_feedback_live (g_tx->sc[SC_FEEDBACK_LIVE])
+#define stat_feedback_loops (g_tx->sc[SC_FEEDBACK_LOOPS])
+#define stat_feedback_barriers (g_tx->sc[SC_FEEDBACK_BARRIERS])
+#define stat_upload_bytes (g_tx->sc[SC_UPLOAD_BYTES])
+#define stat_sets (g_tx->sc[SC_SETS])
+#define stat_sets_reused (g_tx->sc[SC_SETS_REUSED])
+#define stat_build_waits (g_tx->sc[SC_BUILD_WAITS])
+#define stat_gcopy_delta (g_tx->sc[SC_GCOPY_DELTA])
+#define stat_gcopy_delta_bytes (g_tx->sc[SC_GCOPY_DELTA_BYTES])
+#define stat_hash_sync (g_tx->sc[SC_HASH_SYNC])
+#define stat_hash_rb (g_tx->sc[SC_HASH_RB])
+#define cum_draws (g_tx->sc[SC_CUM_DRAWS])
+#define chunk_draws (g_tx->chunk_n)  // draws and dispatches recorded since the last submission
+static uint64_t stat_wait_ns, stat_flushes;
 // SAVAGEWIND_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
 static int prof = -1;
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
-static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static uint64_t cum_exec, cum_wait, cum_submits;  // (profiling) never reset: hitch log
 static uint64_t cum_xwait;  // (profiling) the part of cum_wait spent inside backend_execute
 static __thread bool in_execute;  // (this thread is in backend_execute)
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
@@ -284,7 +314,6 @@ static Sub subs[3][SUBS];  // per context (Tx ctx), slot cur_sub of both in the 
 static int cur_sub;
 static uint64_t submit_seq;  // last submitted
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t chunk_draws;  // draws and dispatches recorded since the last submission
 static bool chunk_hold;       // a shader that stores to guest memory was recorded since the last submission
 
 static pthread_mutex_t gpu_mutex;
@@ -750,10 +779,8 @@ static void uub_note(uint64_t lo, uint64_t hi) {
 // Bases are per submission (a chunk is reused only once its submissions complete). PS4 bench (open world, standing):
 // 25.0 -> 25.9 fps, memcpy 10% -> 3% of the queue thread. The PC's Iris Xe, short of GPU time, lost 7% to the ~10000
 // GPU copies a second (49.2 -> 45.9 fps standing still): off there. SAVAGEWIND_VK_GCOPY_DELTA=0 / 1: off / on.
-static uint64_t stat_gcopy_delta, stat_gcopy_delta_bytes;
 // Bytes of guest memory hashed (the "hash" field): linear targets before a pass (linear_target_sync), after a copy back
 // lands (readbacks), and textures' full hashes (textures.c upload_texture)
-static uint64_t stat_hash_sync, stat_hash_rb;
 static bool guest_copy_delta(__typeof__(gcopy[0]) *e, uint64_t addr, uint64_t size, VkSpan *out) {
     TX_LOCAL();
     static int on = -1;
@@ -6969,6 +6996,12 @@ static void split_log(void) {
     split_uub_wait_ns = 0;
     memset(split_lists, 0, sizeof split_lists);
 }
+// (split_join_, the workers done) a worker's counters into the queue thread's
+static void tx_stats_fold(Tx *w) {
+    for (int i = 0; i < SC_N; i++) tx_main.sc[i] += w->sc[i], w->sc[i] = 0;
+    for (int i = 0; i < 4; i++) tx_main.sdraws[i] += w->sdraws[i], w->sdraws[i] = 0;
+    tx_main.chunk_n += w->chunk_n, w->chunk_n = 0;
+}
 static void split_join_(int why) {  // (the queue thread)
     if (!(split_busy || split_pending) || g_tx->ctx) return;
     bool was_split = split_busy;
@@ -6986,6 +7019,8 @@ static void split_join_(int why) {  // (the queue thread)
         pthread_mutex_unlock(&split_mu);
     }
     uint64_t t1 = SDL_GetTicksNS();
+    tx_stats_fold(&tx_w);
+    tx_stats_fold(&tx_w2);
     split_ns[1] += t1 - t0;
     split_why[why][0]++, split_why[why][1] += t1 - t0;
     SPLIT_TRACE("[trace] join why %d at %llu (j %d, busy %d)\n", why, (unsigned long long)g_tx->op_n, split_j, was_split);
