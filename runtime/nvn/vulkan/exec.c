@@ -146,6 +146,7 @@ typedef struct Tx {
     uint64_t sc[SC_N];  // (the stat_* macros)
     uint64_t sdraws[4];  // (split_draws)
     uint32_t chunk_n;  // (chunk_draws)
+    uint64_t opc[CMD_COUNT];  // (op_counts: every command)
 } Tx;
 static Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static uint64_t split_why[4][2];  // split_join_ by reason (submit, journal commit, order point, list end): joins, ns
@@ -292,7 +293,7 @@ static _Atomic int stat_compiles;  // programs and pipelines built where first n
 static _Atomic int stat_warm;      // ... found built: by the pre-warm (pso_init) or for other programs with the same stages
 static void pso_init(void);
 static _Atomic uint64_t prof_c_tr, prof_c_prog, prof_c_pipe, prof_c_comp, prof_c_ntr, prof_c_nprog, prof_c_npipe;  // (VK_PROF) compile ns / counts
-static uint64_t op_counts[CMD_COUNT];
+#define op_counts (g_tx->opc)
 bool g_debug_frame;
 static char stats_text[2048];
 void vk_collect_dead(void);
@@ -1685,7 +1686,7 @@ static void begin_pass(void) {
             pass_linear_has_view[pass_nlinear++] = st.rt.has_cview[i];
             linear_target_sync(st.rt.color[i]);
         }
-    pass_dbg_draws = 0;
+    if (pass_dbg_draws) pass_dbg_draws = 0;
     pass_samples = 1;
     for (int i = 0; i < st.rt.ncolor; i++) {
         NvnTexture *t = st.rt.color[i];
@@ -3899,7 +3900,7 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
     VkBuffer b;
     VkDeviceSize off;
     if (!guest_direct(addr, size, &b, &off)) return false;
-    ubo_direct_used = true;
+    if (!ubo_direct_used) ubo_direct_used = true;  // (stored only when it changes: both translating threads pass here, and its cache line holds flags every command reads)
     *out = (VkDescriptorBufferInfo){b, off, size};
     return true;
 }
@@ -7001,6 +7002,7 @@ static void tx_stats_fold(Tx *w) {
     for (int i = 0; i < SC_N; i++) tx_main.sc[i] += w->sc[i], w->sc[i] = 0;
     for (int i = 0; i < 4; i++) tx_main.sdraws[i] += w->sdraws[i], w->sdraws[i] = 0;
     tx_main.chunk_n += w->chunk_n, w->chunk_n = 0;
+    for (int i = 0; i < CMD_COUNT; i++) tx_main.opc[i] += w->opc[i], w->opc[i] = 0;
 }
 static void split_join_(int why) {  // (the queue thread)
     if (!(split_busy || split_pending) || g_tx->ctx) return;
