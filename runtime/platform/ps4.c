@@ -473,6 +473,9 @@ static void log_memory(const char *why) {
     char top[600];
     ps4_heap_top(top, sizeof top);
     fprintf(stderr, "[plat] heap by caller (sampled, MB):%s\n", top);
+    extern void vk_textures_stats(char *out, size_t n);  // (nvn/vulkan/textures.c)
+    vk_textures_stats(top, sizeof top);
+    fprintf(stderr, "[plat] GPU %s\n", top);
 }
 
 static void *hang_watch(void *arg) {

@@ -1,4 +1,4 @@
-// Savage Wind entry: load modules, set up the kernel, run nn::init::Start on the main thread.
+// BetterSavage entry: load modules, set up the kernel, run nn::init::Start on the main thread.
 #include <SDL3/SDL.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -335,7 +335,7 @@ static int build_romfs_image(const char *root) {
 
 // The start screen (runtime/ui/launcher.mm), in one of two modes: SETUP sets the game files up and nothing else (a
 // plain start before they're ready; the game starts once they are), CONFIG is the whole configuration screen - Play,
-// Settings, the game files, Quit ("Savage Wind Configuration", --config; Quit to Start Screen comes back to it).
+// Settings, the game files, Quit ("BetterSavage Configuration", --config; Quit to Start Screen comes back to it).
 enum { LAUNCHER_SETUP, LAUNCHER_CONFIG, LAUNCHER_NONE };
 void launcher_run(const char *root, int mode);
 bool launcher_game_ready(const char *root);
@@ -365,7 +365,7 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
 #ifdef __APPLE__
-    if (launcher_config_key_held()) config = true;  // (the Mac's "Savage Wind Configuration": Option held)
+    if (launcher_config_key_held()) config = true;  // (the Mac's "BetterSavage Configuration": Option held)
 #endif
 #ifdef __ORBIS__
     skip_launcher = true;  // (no start screen: the game files and code are set up on the PC, docs/ps4.md)

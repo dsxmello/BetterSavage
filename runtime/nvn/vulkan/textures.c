@@ -370,6 +370,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VkClearColorValue zero = {{0}};
         VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
+        vk_full_barrier(cb);  // the clear lands before the uploads that follow it (upstream PR #756: water)
     }
     if (depthfmt) {
         // New depth / stencil images start zeroed (as fresh memory reads on Apple GPUs). The game builds its depth
@@ -632,6 +633,35 @@ static TexBackend *tex_backend(NvnTexture *t) {
 void backend_texture_destroyed(NvnTexture *t) {
     gpu_lock();
     release_backend(t);
+    gpu_unlock();
+}
+
+// (PS4 memory lines) where the images' memory is: all, held by finalized textures, idle (kept), unchecked for 30 s
+void vk_textures_stats(char *out, size_t n) {
+    uint64_t all = 0, fin = 0, idle = 0, stale = 0, now = vk_frame_counter();
+    int nfin = 0, nstale = 0;
+    gpu_lock();
+    for (int i = 0; i < g_nimages; i++) {
+        TexBackend *b = g_images[i];
+        if (!b->mem) continue;
+        VmaAllocationInfo ai;
+        vmaGetAllocationInfo(g_vk.vma, b->mem, &ai);
+        all += ai.size;
+        if (b->idle) idle += ai.size;
+        else if (!b->gpu_owned && now - b->checked_frame > 900) { stale += ai.size; nstale++; }
+    }
+    for (int i = 0; i < g_nholders; i++) {
+        TexBackend *b = g_holders[i]->backend;
+        if (!g_holders[i]->finalized || !b || !b->mem) continue;
+        VmaAllocationInfo ai;
+        vmaGetAllocationInfo(g_vk.vma, b->mem, &ai);
+        fin += ai.size;
+        nfin++;
+    }
+    snprintf(out, n, "images %d %llu MB (held %d, finalized holders %d %llu MB, idle %d %llu MB kept %llu MB, "
+             "CPU-owned unchecked 30 s %d %llu MB)", g_nimages, (unsigned long long)(all >> 20), g_nholders, nfin,
+             (unsigned long long)(fin >> 20), g_nidle, (unsigned long long)(idle >> 20),
+             (unsigned long long)(g_kept_bytes >> 20), nstale, (unsigned long long)(stale >> 20));
     gpu_unlock();
 }
 

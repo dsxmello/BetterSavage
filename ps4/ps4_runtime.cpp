@@ -259,7 +259,8 @@ mspace overflowHeap() {
         return msp;
     if (__atomic_exchange_n(&g_overflowTried, true, __ATOMIC_ACQ_REL))
         return __atomic_load_n(&g_overflow, __ATOMIC_ACQUIRE);  // another thread is (or was) at it
-    const size_t sizes[] = {512 * MB, 384 * MB, 256 * MB, 128 * MB};
+    // 256 first: the pool is the GPU's too, and BOTW only creeps past the main heap (~1 MB/min); 512 left it 466 MB.
+    const size_t sizes[] = {256 * MB, 384 * MB, 512 * MB, 128 * MB};
     for (size_t size : sizes) {
         off_t phys = 0;
         if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, 2 * MB, 0, &phys) != 0)

@@ -1422,6 +1422,13 @@ static void readbacks_apply(void) {
     pthread_mutex_unlock(&readback_lock);
 }
 
+// SYNC_LAG=3 hands the game its render targets read back a frame late. For the 1x1 light and exposure targets, read
+// late in their first reads after a start or a load, the water stayed milky white until the next load (upstream
+// 0e21a86/145a419, #362). Their first reads after each loading screen (SAVAGEWIND_VK_WAIT_TINY_READBACKS, 120: about
+// 30 per target; 0 off) make the next nvnSyncWait a full one (nvn/objects.c).
+static int g_tiny_readback_wait;
+bool vk_tiny_readback_take(void) { return __atomic_exchange_n(&g_tiny_readback_wait, 0, __ATOMIC_ACQ_REL); }
+
 static void readback_schedule(VkCommandBuffer cb, NvnTexture *t, const NvnTextureView *v, bool has_view) {
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_NO_LINEAR_READBACK") != NULL;  // (A/B tests)
@@ -1435,6 +1442,16 @@ static void readback_schedule(VkCommandBuffer cb, NvnTexture *t, const NvnTextur
     uint32_t w = b->width, h = b->height, row = w * fi->bpb;
     uint64_t stride = t->stride ? t->stride : row;
     if (stride < row || t->addr < GUEST_LO || t->addr + stride * h > GUEST_HI) return;
+    if (w * h <= 16) {  // (the 1x1 light and exposure targets: see vk_tiny_readback_take)
+        static int lim = -1;
+        if (lim < 0) lim = getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS") ? atoi(getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS")) : 120;
+        extern uint64_t g_stage_load_ns;
+        static uint64_t seen_ld;
+        static int n;
+        uint64_t ld = __atomic_load_n(&g_stage_load_ns, __ATOMIC_RELAXED);
+        if (ld != __atomic_load_n(&seen_ld, __ATOMIC_RELAXED)) { __atomic_store_n(&seen_ld, ld, __ATOMIC_RELAXED); __atomic_store_n(&n, 0, __ATOMIC_RELAXED); }
+        if (lim && __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < lim) __atomic_store_n(&g_tiny_readback_wait, 1, __ATOMIC_RELEASE);
+    }
     {
         static uint64_t seen[16];
         static int nseen;

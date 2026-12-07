@@ -407,6 +407,10 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     }
     if (lag_ticket) {
         queue_wait(nvn_sync_lag() == 3 ? s->ticket : lag_ticket);
+        extern bool vk_tiny_readback_take(void);  // (a 1x1 light/exposure readback after a load: a full wait, nvn/vulkan/exec.c)
+        if (nvn_sync_lag() == 3 && vk_tiny_readback_take()) lag_ticket = 0;
+    }
+    if (lag_ticket) {
         uint64_t seq = g_fence_hist[lag_ticket % FENCE_HIST].ticket == lag_ticket ? g_fence_hist[lag_ticket % FENCE_HIST].seq : 0;
         uint64_t tq1 = frame_split() ? plat_now_ns() : 0;
         if (host_work()) kernel_host_work_begin();
