@@ -147,13 +147,13 @@ typedef struct Tx {
     uint64_t sdraws[4];  // (split_draws)
     uint32_t chunk_n;  // (chunk_draws)
     uint64_t opc[CMD_COUNT];  // (op_counts: every command)
-} Tx;
-static Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
+} __attribute__((aligned(64))) Tx;  // (each context on cache lines of its own: the threads write theirs for every draw)
+static _Alignas(64) Tx tx_main = {.snap_reason = "?", .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1, .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static uint64_t split_why[4][2];  // split_join_ by reason (submit, journal commit, order point, list end): joins, ns
 #define split_draws (g_tx->sdraws)  // (draw_) by the queue thread, by the split worker, the queue beside it, the second worker
-static Tx tx_w = {.ctx = 1, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
+static _Alignas(64) Tx tx_w = {.ctx = 1, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
                   .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
-static Tx tx_w2 = {.ctx = 2, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
+static _Alignas(64) Tx tx_w2 = {.ctx = 2, .tr_active = -1, .pass_sx = 1, .pass_sy = 1, .vp_sx = 1, .vp_sy = 1,
                    .pass_samples = 1, .gcopy_gen = 1, .dyn_epoch = 1, .key_gen = 1};
 static _Thread_local Tx *g_tx __attribute__((tls_model("initial-exec"))) = &tx_main;
 // (P4, split_start) the worker's context at the start of its part: the queue thread's state, nothing remembered
@@ -7048,7 +7048,9 @@ static void split_join_(int why) {  // (the queue thread)
     if (step < 0) step = getenv("SAVAGEWIND_VK_SPLIT_STEP") && atoi(getenv("SAVAGEWIND_VK_SPLIT_STEP")) > 0;
     if (was_split && !early && split_nw == 1 && !step && split_done_k[1] > split_go_ns && t0 > split_go_ns) {
         double f = split_frac, a = (double)(split_done_k[1] - split_go_ns) / f, b = (double)(t0 - split_go_ns) / (1 - f);
-        f += 0.5 * (b / (a + b) - f);
+        static double gain = -1;  // (SAVAGEWIND_VK_SPLIT_GAIN: the step toward that share, default half way)
+        if (gain < 0) { const char *e = getenv("SAVAGEWIND_VK_SPLIT_GAIN"); gain = e ? atof(e) : 0.5; if (gain <= 0 || gain > 1) gain = 0.5; }
+        f += gain * (b / (a + b) - f);
         split_frac = f < 0.01 ? 0.01 : f > 0.85 ? 0.85 : f;
     }
     for (int k = 1; was_split && !early && (step || split_nw > 1) && k <= split_nw; k++) {

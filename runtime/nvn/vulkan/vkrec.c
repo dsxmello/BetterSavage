@@ -38,10 +38,13 @@ typedef struct { uint32_t op, size; } Hdr;  // size: the whole entry, a multiple
 // A ring per recording thread (the queue thread's, 0; the translation worker's, 1: vr_use_ring), each run in its own
 // order by this thread; the thread putting commands reaches its own through r_cur.
 #define NRINGS 3
+// (the producer's fields and the consumer's on cache lines of their own, and each ring on its own: the queue thread,
+// the worker and vkrec write them for every command, and a shared line goes back and forth between their CPUs)
 typedef struct {
-    uint8_t *buf;
-    _Atomic uint64_t head, tail;  // bytes put / run (never wrap: the position is % RING)
+    _Alignas(64) uint8_t *buf;
+    _Atomic uint64_t head;        // bytes put (never wrap: the position is % RING)
     uint64_t put_at;              // (producer) the entry being written ends here once committed
+    _Alignas(64) _Atomic uint64_t tail;  // bytes run
     _Atomic uint64_t slept_at;    // (consumer) where it caught up when it went to sleep
 } VrRing;
 static VrRing rings[NRINGS];
