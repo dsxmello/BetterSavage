@@ -215,6 +215,10 @@ static uint64_t stack_used_max(bool guest) {
 // the line below logs the policy), so the better one never took the core back and the game hung at Continue. SAVAGEWIND_PS4_PIN=0: no pinning (the system places every thread, as before).
 void plat_log(const char *fmt, ...);
 static uint64_t g_cpus;  // the CPUs the process may use (0: pinning off)
+static pthread_mutex_t g_guests_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_guests[512];  // the game's threads pinned to the guest CPUs (with the split worker on: ps4_guests_wide)
+static int g_nguests;
+static bool g_guests_wide = true;  // (the worker starts held: title, menus, the first load)
 static pthread_once_t g_pin_once = PTHREAD_ONCE_INIT;
 static void pin_init(void) {
     const char *e = getenv("SAVAGEWIND_PS4_PIN");
@@ -251,8 +255,37 @@ void ps4_pin_thread(int role) {
     static int logged[6];
     if (role >= 0 && !__atomic_exchange_n(&logged[role], 1, __ATOMIC_RELAXED))
         plat_log("[plat] pin role %d: cpus 0x%llx\n", role, (unsigned long long)mask);
+    if ((role == 0 || role == 3) && split && !getenv("SAVAGEWIND_PS4_PIN_GUEST") && !(role == 3 && getenv("SAVAGEWIND_PS4_PIN_MAIN"))) {
+        pthread_mutex_lock(&g_guests_mu);
+        if (g_guests_wide) mask = g_cpus & ~0x30ull;
+        if (g_nguests < (int)(sizeof g_guests / sizeof g_guests[0])) g_guests[g_nguests++] = scePthreadSelf();
+        pthread_mutex_unlock(&g_guests_mu);
+    }
     int r = scePthreadSetaffinity(scePthreadSelf(), mask);
     if (r) plat_log("[plat] scePthreadSetaffinity 0x%llx: 0x%x\n", (unsigned long long)mask, r);
+}
+
+// The split worker's CPU (6) goes to the game's threads while the worker is held (a stage loading and a while after:
+// exec.c split_try_arm) and back when it may run. With CPUs 0-3 only, the game's own race in its loads crashed it
+// (f_70000c1fcc after the warp: 3 of 5 runs of 01.61, the worker idle); with 0-3 and 6 it didn't (SPLIT=0 runs).
+void ps4_guests_wide(bool wide) {
+    pthread_mutex_lock(&g_guests_mu);
+    if (g_guests_wide != wide) {
+        g_guests_wide = wide;
+        uint64_t mask = g_cpus & ~(wide ? 0x30ull : 0x70ull);
+        int bad = 0;
+        for (int i = 0; i < g_nguests; i++) bad += scePthreadSetaffinity(g_guests[i], mask) != 0;
+        plat_log("[plat] game threads on cpus 0x%llx (%d threads, %d refused)\n", (unsigned long long)mask, g_nguests, bad);
+    }
+    pthread_mutex_unlock(&g_guests_mu);
+}
+// (a guest thread, as it ends) out of the list above
+void ps4_unpin_guest(void) {
+    void *me = scePthreadSelf();
+    pthread_mutex_lock(&g_guests_mu);
+    for (int i = 0; i < g_nguests; i++)
+        if (g_guests[i] == me) { g_guests[i] = g_guests[--g_nguests]; break; }
+    pthread_mutex_unlock(&g_guests_mu);
 }
 
 // The guest threads' own priorities on the host (PS4: 256 highest .. 767, 700 the default every thread had): Horizon's

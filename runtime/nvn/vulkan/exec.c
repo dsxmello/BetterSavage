@@ -4057,6 +4057,12 @@ typedef SetEnt *TxM_setc;
 typedef struct { VkDescriptorSetLayout layout; uint64_t seq; uint32_t n; VkDescriptorSet set; uint64_t key[MAX_BIND][4]; } TxM_setl[SETL_SLOTS];
 #define setl (*(TxM_setl *)tx_mem(13, sizeof(TxM_setl)))  // (per translation context)
 
+// A 64x64 multiply folded to 64 bits (both halves of the product mixed in one mul).
+static inline uint64_t mum64(uint64_t a, uint64_t b) {
+    unsigned __int128 r = (unsigned __int128)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+
 static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescriptorSet *w, int n) {
     TX_LOCAL();
     static int off = -1;
@@ -4088,11 +4094,14 @@ static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescripto
         }
         h = lh;
         h2 = h ^ 0x6A09E667F3BCC909ull;
-        for (int i = 0; i < n; i++)
-            for (int k = 0; k < 4; k++) {
-                h = (h ^ key[i][k]) * 0x9E3779B97F4A7C15ull; h ^= h >> 29;
-                h2 = (h2 ^ key[i][k]) * 0xC2B2AE3D27D4EB4Full; h2 ^= h2 >> 31;
-            }
+        // (upstream's mask 16) a write's four words folded by two independent 64x64->128 multiplies, then one per hash:
+        // 4 multiplies a write instead of 8 in two serial chains; the key stays effectively 64 bits
+        for (int i = 0; i < n; i++) {
+            uint64_t t = mum64(key[i][1] ^ 0xA0761D6478BD642Full, key[i][2] ^ 0xE7037ED1A0B428DBull) ^
+                         mum64(key[i][3] ^ 0x8EBC6AF09C88C6E3ull, key[i][0] ^ 0x589965CC75374CC3ull);
+            h = mum64(h ^ t, 0x9E3779B97F4A7C15ull);
+            h2 = (h2 ^ t) * 0xC2B2AE3D27D4EB4Full;
+        }
         h ^= h >> 32;
         l->layout = layout; l->seq = seq; l->n = (uint32_t)n;
         memcpy(l->key, key, (size_t)n * sizeof key[0]);
@@ -7176,7 +7185,12 @@ static void split_try_arm(uint64_t a0) {
     if (hold == ~0ull) hold = (uint64_t)((getenv("SAVAGEWIND_VK_SPLIT_LOAD_HOLD") ? atof(getenv("SAVAGEWIND_VK_SPLIT_LOAD_HOLD")) : 20) * 1e9);
     uint64_t ld = __atomic_load_n(&g_stage_load_ns, __ATOMIC_RELAXED);
     extern uint64_t plat_now_ns(void);
-    if (hold && (!ld || plat_now_ns() - ld < hold)) return;  // (also before the first load: title, menus; framepace.c's clock)
+    bool held = hold && (!ld || plat_now_ns() - ld < hold);
+#ifdef __ORBIS__
+    static bool was_held = true;  // (the game's threads start with CPU 6: platform/ps4.c)
+    if (held != was_held) { void ps4_guests_wide(bool); ps4_guests_wide(held); was_held = held; }
+#endif
+    if (held) return;  // (also before the first load: title, menus; framepace.c's clock)
     // (by long gaps and the short ones since: in a run of dispatches 50 commands apart before a long stretch, each
     // order point of the run matched the stretch by its long gaps alone - armed, the queue thread waited for the worker
     // at the next one, 15 commands on, and the worker's share fell for it: 0.29, the stretch's ~70% on this thread)

@@ -591,6 +591,9 @@ static void *thread_main(void *arg) {
     core_acquire(t);
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
     core_release(t);
+#ifdef __ORBIS__
+    { void ps4_unpin_guest(void); ps4_unpin_guest(); }
+#endif
     klock();
     t->finished = true;
     kernel_signal(&t->obj);
