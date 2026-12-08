@@ -1,5 +1,6 @@
 // Guest CPU state and helpers used by recompiled code.
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -19,7 +20,8 @@ typedef struct __attribute__((aligned(16))) Cpu {
     int32_t core_held;       // 336: KThread's core_held and prio (kernel.c), for the game code's dispatch (RT_CALL)
     int32_t prio;            // 340
     struct Cpu *self;        // 344: itself; in a promoted function's copy (tools/promote.py), the Cpu it copies
-    uint8_t _pad[512 - 352];
+    uint64_t excl_seq;       // 352: the exclusive monitor's generation at the load-exclusive (EXCL below)
+    uint8_t _pad[512 - 360];
     __uint128_t v[32];       // 512
 } Cpu;
 
@@ -97,9 +99,26 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
 #define ST32(a, v) (*(GUEST_VOL u32u *)(uintptr_t)(a) = (uint32_t)(v))
 #define ST64(a, v) (*(GUEST_VOL u64u *)(uintptr_t)(a) = (uint64_t)(v))
 
-// ---- exclusive monitor (emulated with compare-and-swap)
+// ---- exclusive monitor: compare-and-swap, plus a generation per 64-byte block of addresses (hashed into a table)
+// that every successful store-exclusive bumps. A compare-and-swap alone has the ABA problem a real monitor doesn't:
+// a lock-free stack's pop (ldxr head; ldr next; stxr next) that stalls while other threads pop it and push the same
+// head back succeeded here and wrote a stale next - the games' lock-free free lists and queues broke under
+// contention (the loading crashes on corrupt data, more often on fewer cores). Now another thread's store-exclusive in
+// between fails it, as on the console. (Plain stores still only fail it by changing the value.)
+#define RT_EXCL_SLOTS 4096
+typedef struct { uint32_t lock, seq; } RtExclSlot;
+extern RtExclSlot rt_excl[RT_EXCL_SLOTS];  // (dispatch.c)
+static inline RtExclSlot *rt_excl_slot(uint64_t a) { return &rt_excl[(a >> 6) & (RT_EXCL_SLOTS - 1)]; }
+static inline void rt_excl_relax(void) {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
 #define EXCL(N, T)                                                                         \
     static inline uint64_t ldx##N(Cpu *c, uint64_t a) {                                    \
+        c->excl_seq = __atomic_load_n(&rt_excl_slot(a)->seq, __ATOMIC_ACQUIRE);            \
         T v = __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                        \
         c->excl_addr = a;                                                                  \
         c->excl_val = v;                                                                   \
@@ -108,9 +127,15 @@ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
     static inline uint32_t stx##N(Cpu *c, uint64_t a, uint64_t v) {                        \
         if (c->excl_addr != a) return 1;                                                   \
         c->excl_addr = ~0ull;                                                              \
+        RtExclSlot *s_ = rt_excl_slot(a);                                                  \
+        while (__atomic_exchange_n(&s_->lock, 1, __ATOMIC_ACQUIRE)) rt_excl_relax();       \
         T expected = (T)c->excl_val;                                                       \
-        return !__atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,         \
-                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);           \
+        bool ok_ = s_->seq == (uint32_t)c->excl_seq &&                                     \
+                   __atomic_compare_exchange_n((T *)(uintptr_t)a, &expected, (T)v, 0,      \
+                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);        \
+        if (ok_) __atomic_store_n(&s_->seq, s_->seq + 1, __ATOMIC_RELEASE);                \
+        __atomic_store_n(&s_->lock, 0, __ATOMIC_RELEASE);                                  \
+        return !ok_;                                                                       \
     }                                                                                      \
     static inline uint64_t lda##N(uint64_t a) {                                            \
         return __atomic_load_n((T *)(uintptr_t)a, __ATOMIC_ACQUIRE);                       \

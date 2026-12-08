@@ -150,6 +150,8 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return tables[t].fns[i];
 }
 
+RtExclSlot rt_excl[RT_EXCL_SLOTS] __attribute__((aligned(64)));  // (cpu.h EXCL: the exclusive monitor's generations)
+
 // Small direct-mapped cache in front of the binary search (each thread's; the game code reads it too: cpu.h RT_CALL)
 #define DCACHE RT_DCACHE
 __thread RtDcacheEnt rt_dcache[DCACHE];
