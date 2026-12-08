@@ -158,6 +158,7 @@ typedef struct {
     KThread *waiting[64];
     int nwaiting;
     uint64_t next_ticket;
+    uint64_t rel_ns, gap_ns, gaps;  // (measuring) released with waiters at; free with waiters, total and count
 } Core;
 #define CORE_TOKENS (4 * 64)  // (by core, or by core * 64 + priority with SAVAGEWIND_CORES=2)
 static Core g_cores[CORE_TOKENS];
@@ -266,9 +267,10 @@ static void core_acquire(KThread *t) {
     // (core_bcast: every waiter on k->cv woken at each release and every 1 ms, as before 01.74; else each sleeps on its
     // own core_cv and the release wakes only the one whose turn it is: ~10 job threads wait on core 1, thousands of
     // hand-offs a second, and the woken losers ran on the same 4 CPUs as the token holders)
-    while ((k->owner || !core_next(k, t)) && !g_rt_unwind)
+    while ((k->owner || !core_next(k, t)) && !g_rt_unwind) {
         if (core_bcast) plat_cond_wait_ms(&k->cv, &k->m, 1);
         else plat_cond_wait_ms(&t->core_cv, &k->m, 20);
+    }
     if (w0) {
         uint64_t w = plat_now_ns() - w0;
         __atomic_fetch_add(&t->core_wait_ns, w, __ATOMIC_RELAXED);
@@ -279,6 +281,7 @@ static void core_acquire(KThread *t) {
     for (int i = 0; i < k->nwaiting; i++)
         if (k->waiting[i] == t) { k->waiting[i] = k->waiting[--k->nwaiting]; break; }
     core_best_update(k);
+    if (!k->owner && k->rel_ns) { k->gap_ns += plat_now_ns() - k->rel_ns; k->gaps++; k->rel_ns = 0; }
     if (!k->owner) k->owner = t;  // (during a reboot the core may stay with another thread: run anyway)
     t->core_held = k->owner == t ? idx : -1;
     t->cpu.core_held = t->core_held < 0 ? -1 : g_cores_on == 2 ? idx / 64 : idx;  // (cpu.h g_core_preempt: per core)
@@ -293,6 +296,7 @@ static void core_release(KThread *t) {
     if (k->owner == t) k->owner = NULL;
     t->core_held = t->cpu.core_held = -1;
     core_flag_update(k);
+    if (k->nwaiting && !k->rel_ns) k->rel_ns = plat_now_ns();
     core_wake_next(k);
     pthread_mutex_unlock(&k->m);
 }
@@ -502,6 +506,16 @@ void kernel_log_core_waits(void) {
         if (t->finished || w * 200 < span) continue;  // (under 0.5%)
         n += snprintf(line + n, sizeof line - n, " h%x c%d %.1f%% (%u, %.1f%% behind worse)", t->handle, t->core & 3,
                       100.0 * (double)w / (double)span, nw, 100.0 * (double)ww / (double)span);
+    }
+    // hand-offs: per core, the time its token lay free with a waiter (the waker's host wake-up) and how many
+    for (int i = 0; i < 4 && n < (int)sizeof line - 60; i++) {
+        Core *k = &g_cores[i];
+        pthread_mutex_lock(&k->m);
+        uint64_t g = k->gap_ns, c = k->gaps;
+        k->gap_ns = k->gaps = 0;
+        pthread_mutex_unlock(&k->m);
+        if (c) n += snprintf(line + n, sizeof line - n, " | c%d free %.1f%% (%llu, %llu us avg)", i, 100.0 * (double)g / (double)span,
+                             (unsigned long long)c, (unsigned long long)(g / c / 1000));
     }
     // [blocks]: the threads that spent over 5% of the time blocked
     char bl[4096];
