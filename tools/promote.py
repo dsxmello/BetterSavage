@@ -480,3 +480,95 @@ def analyze(m, entries, hle, log):
     log(f'promote: {len(fns)} of {len(entries)} functions promoted ({len(abi)} compiled functions), {rounds} '
         f'analyses; temporaries or flags in: {n_li}, out: {n_out}; {nv} with V registers')
     return fns, {a: li_of(a) for a in LI}, OUT
+
+
+# ---- compare fusion (after the passes above, on a promoted function's lines)
+# A flag-setting compare keeps its operands in fa_ / fb_, and the conditions read in the same straight run (no label,
+# call or other flag write between) become one C compare: `cmp; b.lt` was the packed NZCV built bit by bit
+# (sub, xor, andn, and, or, sets: clang doesn't fold it back) and its bits taken apart again. The packed value is still
+# computed: clang drops it where nothing reads it. Off unless SW_FUSE=1 (environment, at generation): PC -2.6% game
+# cycles/frame (noise level); PS4 01.65 37.5 fps vs 38.6 (17k functions lost their PGO profile: unsettled).
+_SETTER = re.compile(r'\b(subs|adds|logic)(32|64)\(nz_, ')
+_OTHER_FLAGS = re.compile(r'\b(?:adcs|sbcs|adc|sbc)(?:32|64)\(nz_|nz_->nzcv\s*=(?!=)|nz_->nzcv\s*[|&^]=|\(c\);|RT_CALL|RT_TAIL|rt_svc|__asm__|asm volatile')
+_COND = re.compile(r'COND_([A-Z]{2})\(nz_\)')
+
+
+def _args(line, start):
+    """The comma-separated arguments of the call whose '(' is just before start, and the index of its ')'."""
+    depth, args, cur = 0, [], start
+    for i in range(start, len(line)):
+        ch = line[i]
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            if depth == 0:
+                args.append(line[cur:i])
+                return args, i
+            depth -= 1
+        elif ch == ',' and depth == 0:
+            args.append(line[cur:i])
+            cur = i + 1
+    return None, -1
+
+
+def _cond(kind, w, cc):
+    t, s = ('uint32_t', 'int32_t') if w == '32' else ('uint64_t', 'int64_t')
+    a, b = f'({t})fa_', f'({t})fb_'
+    if kind == 'subs':
+        ops = {'EQ': '==', 'NE': '!=', 'CS': '>=', 'CC': '<', 'HI': '>', 'LS': '<='}
+        if cc in ops:
+            return f'({a} {ops[cc]} {b})'
+        sops = {'GE': '>=', 'LT': '<', 'GT': '>', 'LE': '<='}
+        if cc in sops:
+            return f'(({s}){a} {sops[cc]} ({s}){b})'
+        if cc in ('MI', 'PL'):
+            return f'(({s})({t})({a} - {b}) {"<" if cc == "MI" else ">="} 0)'
+        return None
+    r = f'(({s})({t})({a} + {b}))' if kind == 'adds' else f'(({s}){a})'
+    if kind == 'adds' and cc in ('EQ', 'NE', 'MI', 'PL'):
+        return {'EQ': f'({r} == 0)', 'NE': f'({r} != 0)', 'MI': f'({r} < 0)', 'PL': f'({r} >= 0)'}[cc]
+    if kind == 'logic':  # (C and V clear: GE/LT/GT/LE from the sign and zero alone)
+        return {'EQ': f'({r} == 0)', 'NE': f'({r} != 0)', 'MI': f'({r} < 0)', 'PL': f'({r} >= 0)', 'GE': f'({r} >= 0)',
+                'LT': f'({r} < 0)', 'GT': f'({r} > 0)', 'LE': f'({r} <= 0)'}.get(cc)
+    return None
+
+
+def fuse(lines):
+    """lines: a promoted function's C lines (gen.py emit_function). Returns them with compares fused."""
+    if os.environ.get('SW_FUSE') != '1':
+        return lines
+    out, state, used = [], None, False
+    for line in lines:
+        body = line.lstrip()
+        if body.startswith('L_'):
+            state = None
+        setters = list(_SETTER.finditer(line))
+        if len(setters) == 1 and not _OTHER_FLAGS.search(line) and 'if (' not in line[:setters[0].start()] and '?' not in line[:setters[0].start()]:
+            m = setters[0]
+            args, end = _args(line, m.end())
+            nargs = 2 if m.group(1) != 'logic' else 1
+            if args is not None and len(args) == nargs:
+                if nargs == 2:
+                    new = f'{m.group(1)}{m.group(2)}(nz_, (fa_ = ({args[0]})), (fb_ = ({args[1]})))'
+                else:
+                    new = f'logic{m.group(2)}(nz_, (fa_ = ({args[0]})))'
+                line = line[:m.start()] + new + line[end + 1:]
+                state, used = (m.group(1), m.group(2)), True
+                out.append(line)
+                continue
+            state = None
+        elif setters:
+            state = None
+            out.append(line)
+            continue
+        if state:
+            def rep(m):
+                e = _cond(state[0], state[1], m.group(1))
+                return e if e else m.group(0)
+            line = _COND.sub(rep, line)  # (read before whatever else the line does)
+        if _OTHER_FLAGS.search(line):
+            state = None
+        out.append(line)
+    if used:
+        out.insert(1, '    uint64_t fa_ = 0, fb_ = 0;')
+    return out

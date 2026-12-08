@@ -593,7 +593,7 @@ class Module:
             out.append(f'    switch (c->pc) {{ {cases} default: break; }}')
             out.append('    RT_TAIL(c);')
         out.append('}')
-        return out
+        return promote.fuse(out) if promoted and mode != 'resume' else out
 
 
 def write_if_changed(path, text):
