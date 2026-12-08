@@ -199,6 +199,7 @@ static void core_best_update(Core *k) {  // (k->m held)
     core_flag_update(k);
 }
 
+static int core_bcast;  // SAVAGEWIND_CORE_BCAST=1 (cores_init)
 static pthread_once_t g_cores_once = PTHREAD_ONCE_INIT;
 static void cores_init(void) {
     const char *e = getenv("SAVAGEWIND_CORES");
@@ -210,6 +211,7 @@ static void cores_init(void) {
 #else
     int def = 1;
 #endif
+    core_bcast = getenv("SAVAGEWIND_CORE_BCAST") != NULL;
     g_cores_on = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "2") ? 2 : def;
     for (int i = 0; i < CORE_TOKENS; i++) {
         pthread_mutex_init(&g_cores[i].m, NULL);
@@ -231,6 +233,22 @@ static bool core_next(Core *k, KThread *t) {
     return true;
 }
 
+// Wakes the waiter whose turn it is (core_next), or every waiter with core_bcast. Caller holds k->m.
+static void core_wake_next(Core *k) {
+    if (core_bcast) { pthread_cond_broadcast(&k->cv); return; }
+    KThread *n = NULL;
+    for (int i = 0; i < k->nwaiting; i++) {
+        KThread *o = k->waiting[i];
+        if (!n || o->prio < n->prio || (o->prio == n->prio && o->core_ticket < n->core_ticket)) n = o;
+    }
+    if (n) pthread_cond_signal(&n->core_cv);
+}
+
+static void core_wake_all(Core *k) {  // (k->m held)
+    pthread_cond_broadcast(&k->cv);
+    for (int i = 0; i < k->nwaiting; i++) pthread_cond_signal(&k->waiting[i]->core_cv);
+}
+
 static void core_acquire(KThread *t) {
     if (!t || !cores_on() || t->core_held >= 0 || t->off_cores) return;
     static int one_core = -1;  // (debug) SAVAGEWIND_ONE_CORE=1: every thread on core 0, one guest thread at a time
@@ -245,7 +263,12 @@ static void core_acquire(KThread *t) {
     core_best_update(k);
     uint64_t w0 = (k->owner || !core_next(k, t)) ? plat_now_ns() : 0;
     bool behind_worse = k->owner && k->owner->prio > t->prio;
-    while ((k->owner || !core_next(k, t)) && !g_rt_unwind) plat_cond_wait_ms(&k->cv, &k->m, 1);
+    // (core_bcast: every waiter on k->cv woken at each release and every 1 ms, as before 01.74; else each sleeps on its
+    // own core_cv and the release wakes only the one whose turn it is: ~10 job threads wait on core 1, thousands of
+    // hand-offs a second, and the woken losers ran on the same 4 CPUs as the token holders)
+    while ((k->owner || !core_next(k, t)) && !g_rt_unwind)
+        if (core_bcast) plat_cond_wait_ms(&k->cv, &k->m, 1);
+        else plat_cond_wait_ms(&t->core_cv, &k->m, 20);
     if (w0) {
         uint64_t w = plat_now_ns() - w0;
         __atomic_fetch_add(&t->core_wait_ns, w, __ATOMIC_RELAXED);
@@ -270,7 +293,7 @@ static void core_release(KThread *t) {
     if (k->owner == t) k->owner = NULL;
     t->core_held = t->cpu.core_held = -1;
     core_flag_update(k);
-    pthread_cond_broadcast(&k->cv);
+    core_wake_next(k);
     pthread_mutex_unlock(&k->m);
 }
 
@@ -620,6 +643,7 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     }
     t->svc_now = -1;
     pthread_cond_init(&t->cond, NULL);
+    pthread_cond_init(&t->core_cv, NULL);
     t->obj.type = KOBJ_THREAD;
     t->entry = entry;
     t->prio = t->base_prio = t->cpu.prio = prio;
@@ -734,7 +758,7 @@ static void prio_set(KThread *t, int p) {
     Core *k = &g_cores[t->core_tok];  // (waiting for its token or holding it: the waiters' order and the best wait change)
     pthread_mutex_lock(&k->m);
     core_best_update(k);
-    pthread_cond_broadcast(&k->cv);
+    core_wake_all(k);
     pthread_mutex_unlock(&k->m);
 }
 
@@ -1449,7 +1473,7 @@ void kernel_stop_threads(void (*idle)(void)) {
         cores_on();  // (the tokens initialized)
         for (int i = 0; i < CORE_TOKENS; i++) {  // threads waiting for a core run on to their next safe point
             pthread_mutex_lock(&g_cores[i].m);
-            pthread_cond_broadcast(&g_cores[i].cv);
+            core_wake_all(&g_cores[i]);
             pthread_mutex_unlock(&g_cores[i].m);
         }
         if (!live) break;
@@ -1479,6 +1503,7 @@ void kernel_reset(void) {
     for (KThread *t = g_threads, *next; t; t = next) {
         next = t->anext;
         pthread_cond_destroy(&t->cond);
+        pthread_cond_destroy(&t->core_cv);
 #ifdef _WIN32
         _aligned_free(t);
 #else

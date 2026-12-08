@@ -42,6 +42,7 @@ struct KThread {
     int core_held;
     int core_tok;  // the core token it last waited for or held (kernel.c core_acquire: a core, or a core and priority)
     uint64_t core_ticket;
+    pthread_cond_t core_cv;  // waits for its core's token on this (k->m); core_release signals only the next waiter
     bool off_cores;  // runs beside the cores, never holding one (kernel_thread_off_cores)
     uint64_t core_wait_ns;  // (measuring) time spent waiting for its core's token (kernel_log_core_waits)
     // (measuring) of those waits, how many, and the time of the ones that began with a worse (higher prio number)
