@@ -71,7 +71,9 @@ static void wake(void) {  // (the consumer sleeps once it has caught up and foun
     pthread_mutex_unlock(&r_lock);
 }
 
+static _Thread_local bool r_direct;  // (vr_direct: this thread records its own commands)
 bool vr_enabled(void) {
+    if (r_direct) return false;
     if (r_on < 0) {
 #ifdef __ORBIS__
         r_on = 1;
@@ -701,6 +703,12 @@ static void cb_check(int k, uint32_t op, void *p) {
 
 // This thread's ring k gets the commands the calling thread puts from now on (1: the translation worker's). Its ring is
 // made at the first call; the thread's earlier commands must have been run (vr_sync) first.
+// The calling thread records its own commands from now on, at once, past the ring (a split worker: its part's commands
+// recorded by vkrec were still being recorded at the part's end, ~1.8 ms a frame waited). Its vr_sync returns at once.
+void vr_direct(void) {
+    vr_enabled();
+    r_direct = true;
+}
 void vr_use_ring(int k) {
     if (!vr_enabled() || k < 0 || k >= NRINGS) return;
     if (!rings[k].buf) rings[k].buf = aligned_alloc(64, RING);
@@ -720,6 +728,8 @@ static void *rec_thread(void *arg) {
     // thread's own commands are needed only at the submission. SAVAGEWIND_VK_REC_PRIO=0: ring order (0 first, whole).
     const char *pe = getenv("SAVAGEWIND_VK_REC_PRIO");
     const bool prio = !pe || atoi(pe) != 0;
+    const char *ye = getenv("SAVAGEWIND_VK_REC_YIELD");  // (ring 0 looks at the workers' every this many commands, 2^n)
+    const int ymask = ye && atoi(ye) > 0 ? (1 << (31 - __builtin_clz((unsigned)atoi(ye)))) - 1 : 31;
     LOG("[vk] vkrec: workers' rings first: %s\n", prio ? "on" : "off");
     for (;;) {
         bool any = false;
@@ -730,7 +740,7 @@ static void *rec_thread(void *arg) {
             uint64_t h = atomic_load_explicit(&R->head, memory_order_acquire);
             int nrun = 0;
             while (t[k] != h) {
-                if (prio && k == 0 && (++nrun & 31) == 0) {  // (a worker's ring waiting: it goes first)
+                if (prio && k == 0 && (++nrun & ymask) == 0) {  // (a worker's ring waiting: it goes first)
                     bool other = false;
                     for (int j = 1; j < NRINGS; j++)
                         if (rings[j].buf && atomic_load_explicit(&rings[j].head, memory_order_relaxed) != t[j]) other = true;

@@ -500,6 +500,7 @@ void vk_gpuprof_report(void) {
 }
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
+static uint64_t split_ring_wait_ns;  // (the queue thread waiting for a worker's ring at a submission: split_log)
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
     if (g_tx->ctx) { split_stat[1]++; return; }  // (the worker never submits: its buffers go with the queue thread's)
@@ -519,6 +520,11 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     int n = 0;
     for (int k = 1; k < 3; k++) {
         Sub *w = &subs[k][cur_sub];
+        if (wl[k]) {  // (its ring recorded before this thread's ring ends its buffers: vkrec runs the rings apart)
+            uint64_t t0 = SDL_GetTicksNS();
+            vr_sync_ring(k);
+            split_ring_wait_ns += SDL_GetTicksNS() - t0;
+        }
         if (wl[k] && w->upload_begun) {
             vk_full_barrier(w->upload);
             VK_CHECK(vkEndCommandBuffer(w->upload));
@@ -6910,6 +6916,7 @@ static void split_uub_take(CmdRec *r) {  // (the worker)
     else stat_uub_same++;
 }
 static uint64_t dry_part_ns, dry_part_cmds, dry_go_op;  // (the queue thread's dry reading, hand-over to cut: one clock read each)
+static uint64_t split_rec_wait_ns;  // (the first worker at its part's end, waiting for vkrec to record its ring)
 static void split_leave_dry(void) {  // (the queue thread at the cut)
     if (!g_tx->ctx && split_go_ns) dry_part_ns += SDL_GetTicksNS() - split_go_ns, dry_part_cmds += g_tx->op_n - dry_go_op;
     g_tx->split = 0;
@@ -6921,6 +6928,9 @@ static void *split_main(void *arg) {
     g_tx = me;
     snap_reason = "?";
     vr_use_ring(k);
+    // SAVAGEWIND_VK_SPLIT_DIRECT=1: the worker records its commands itself (its core has room; vkrec, recording both
+    // rings, was behind on the worker's at its part's end)
+    if (getenv("SAVAGEWIND_VK_SPLIT_DIRECT") && atoi(getenv("SAVAGEWIND_VK_SPLIT_DIRECT")) > 0) vr_direct();
 #ifdef __ORBIS__
     extern void ps4_profile_thread(const char *name);
     if (!(split_test & 4)) ps4_profile_thread(k == 1 ? "txw" : "txw2");
@@ -6969,11 +6979,18 @@ static void split_part_end(Tx *t) {
     vk_end_pass();
     t->split = 0;
     uubj_lim = -1;
-    // its commands recorded before it says it is done (vkrec recording them after the join, as vr_sync_ring in
-    // vk_submit_extra let it - 01.43/01.44 - the game crashed on corrupt memory in 6 of 7 loads: they read what the
-    // queue thread changed after the join)
-    vr_sync();
+    // Its commands recorded by vkrec before it says it is done (the queue thread also waits for its ring, vr_sync_ring,
+    // before it ends and submits its buffers: vk_submit_extra). This vr_sync (~1.8 ms a frame, the queue thread
+    // waiting for it at the join) came back for 01.43/01.44's loading crashes, which it didn't fix (01.45 still
+    // fell: the game's loading race, Worker de tradução (0.7).md). Still the default: without it (SAVAGEWIND_VK_SPLIT_RECSYNC=0,
+    // 01.69) the wait moved to the submission (vkrec behind on the worker's ring: 1.4 ms a frame) and the larger share
+    // the worker got grew the queue thread's dry reading: 39.2 fps vs 40.3.
+    static int recsync = -1;
+    if (recsync < 0) recsync = !getenv("SAVAGEWIND_VK_SPLIT_RECSYNC") || atoi(getenv("SAVAGEWIND_VK_SPLIT_RECSYNC")) != 0;
+    uint64_t ts = SDL_GetTicksNS();
+    if (recsync) vr_sync();
     uint64_t t1 = SDL_GetTicksNS();
+    if (t->ctx == 1) split_rec_wait_ns += t1 - ts;
     split_done_k[t->ctx] = t1;
     if (sj_go_ns) {
         if (t->ctx == 1) split_ns[3] += t1 - sj_go_ns;
@@ -6991,7 +7008,8 @@ static void split_log(void) {
         (unsigned long long)renderer_present_count(), (unsigned long long)split_lists[0], (unsigned long long)split_lists[1], split_fr[0], split_fr[1], split_fr[2], split_ns[0] / 1e6, split_ns[3] / 1e6, split_ns[1] / 1e6,
         split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)(split_draws[0] + split_draws[2]), (unsigned long long)split_draws[2], (unsigned long long)(split_draws[1] + split_draws[3]), (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
         (unsigned long long)split_stat[2]);
-    LOG("[vk] split: the queue thread's dry reading %.1f ms, %llu commands\n", dry_part_ns / 1e6, (unsigned long long)dry_part_cmds);
+    LOG("[vk] split: the queue thread's dry reading %.1f ms, %llu commands; the worker waited for vkrec at its parts' ends %.1f ms, the queue thread for its ring at the submissions %.1f ms\n",
+        dry_part_ns / 1e6, (unsigned long long)dry_part_cmds, split_rec_wait_ns / 1e6, split_ring_wait_ns / 1e6);
     LOG("[vk] split: the 1st list's stretches (%d): %llu-%llu %llu-%llu %llu-%llu %llu-%llu; lists 2-4: %d %d %d\n", split_ng[0],
         (unsigned long long)split_gap[0][0].a0, (unsigned long long)split_gap[0][0].g1, (unsigned long long)split_gap[0][1].a0,
         (unsigned long long)split_gap[0][1].g1, (unsigned long long)split_gap[0][2].a0, (unsigned long long)split_gap[0][2].g1,
@@ -7000,7 +7018,7 @@ static void split_log(void) {
         LOG("[vk] split: second worker: share %.2f %.2f %.2f, translating %.1f ms, draws %llu\n", split_fr2[0], split_fr2[1], split_fr2[2],
             split_ns2 / 1e6, (unsigned long long)split_draws[3]);
     split_ns2 = 0;
-    memset(split_ns, 0, sizeof split_ns), dry_part_ns = dry_part_cmds = 0;
+    memset(split_ns, 0, sizeof split_ns), dry_part_ns = dry_part_cmds = split_rec_wait_ns = split_ring_wait_ns = 0;
     LOG("[vk] split: joins (waited ms): submit %llu (%.1f), journal %llu (%.1f), order point %llu (%.1f), list end %llu (%.1f)\n",
         (unsigned long long)split_why[0][0], split_why[0][1] / 1e6, (unsigned long long)split_why[1][0], split_why[1][1] / 1e6,
         (unsigned long long)split_why[2][0], split_why[2][1] / 1e6, (unsigned long long)split_why[3][0], split_why[3][1] / 1e6);

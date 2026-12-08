@@ -169,6 +169,7 @@ bool vk_replace_file(const char *tmp, const char *path);  // rename over an exis
 bool vr_enabled(void);
 void vr_sync(void);  // until every command put has been recorded
 void vr_sync_ring(int k);  // until another thread's ring k has been recorded so far
+void vr_direct(void);  // (vkrec.c) the calling thread records its commands itself (SAVAGEWIND_VK_SPLIT_DIRECT)
 void vr_use_ring(int k);  // (vkrec.c) the calling thread puts its commands into ring k (1: the translation worker)
 #define CB_ VkCommandBuffer cb
 void vr_CmdBindPipeline(CB_, VkPipelineBindPoint bp, VkPipeline p);
