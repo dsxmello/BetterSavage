@@ -486,8 +486,9 @@ def analyze(m, entries, hle, log):
 # A flag-setting compare keeps its operands in fa_ / fb_, and the conditions read in the same straight run (no label,
 # call or other flag write between) become one C compare: `cmp; b.lt` was the packed NZCV built bit by bit
 # (sub, xor, andn, and, or, sets: clang doesn't fold it back) and its bits taken apart again. The packed value is still
-# computed: clang drops it where nothing reads it. Off unless SW_FUSE=1 (environment, at generation): PC -2.6% game
-# cycles/frame (noise level); PS4 01.65 37.5 fps vs 38.6 (17k functions lost their PGO profile: unsettled).
+# computed: clang drops it where nothing reads it. SW_FUSE=0 (environment, at generation): off. PC -2.6% game cycles a
+# frame; PS4 01.71 (its own PGO profile) 40.8 and 41.2 fps vs 40.3 (01.65, with the old profile: 37.5 - 17k functions
+# had lost theirs).
 _SETTER = re.compile(r'\b(subs|adds|logic)(32|64)\(nz_, ')
 _OTHER_FLAGS = re.compile(r'\b(?:adcs|sbcs|adc|sbc)(?:32|64)\(nz_|nz_->nzcv\s*=(?!=)|nz_->nzcv\s*[|&^]=|\(c\);|RT_CALL|RT_TAIL|rt_svc|__asm__|asm volatile')
 _COND = re.compile(r'COND_([A-Z]{2})\(nz_\)')
@@ -535,7 +536,7 @@ def _cond(kind, w, cc):
 
 def fuse(lines):
     """lines: a promoted function's C lines (gen.py emit_function). Returns them with compares fused."""
-    if os.environ.get('SW_FUSE') != '1':
+    if os.environ.get('SW_FUSE') == '0':
         return lines
     out, state, used = [], None, False
     for line in lines:
