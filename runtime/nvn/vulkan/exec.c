@@ -6909,7 +6909,9 @@ static void split_uub_take(CmdRec *r) {  // (the worker)
     if (sj_wrote[i]) uub_note(r->x[0] + r->x[2], r->x[0] + r->x[2] + r->x[3]);
     else stat_uub_same++;
 }
+static uint64_t dry_part_ns, dry_part_cmds, dry_go_op;  // (the queue thread's dry reading, hand-over to cut: one clock read each)
 static void split_leave_dry(void) {  // (the queue thread at the cut)
+    if (!g_tx->ctx && split_go_ns) dry_part_ns += SDL_GetTicksNS() - split_go_ns, dry_part_cmds += g_tx->op_n - dry_go_op;
     g_tx->split = 0;
     memset(snap_ok, 0, sizeof snap_ok);  // (the worker's part drew over what they copied)
 }
@@ -6989,6 +6991,7 @@ static void split_log(void) {
         (unsigned long long)renderer_present_count(), (unsigned long long)split_lists[0], (unsigned long long)split_lists[1], split_fr[0], split_fr[1], split_fr[2], split_ns[0] / 1e6, split_ns[3] / 1e6, split_ns[1] / 1e6,
         split_ns[2] / 1e6, split_uub_wait_ns / 1e6, (unsigned long long)(split_draws[0] + split_draws[2]), (unsigned long long)split_draws[2], (unsigned long long)(split_draws[1] + split_draws[3]), (unsigned long long)split_stat[0], (unsigned long long)split_stat[1], (unsigned long long)split_stat[3],
         (unsigned long long)split_stat[2]);
+    LOG("[vk] split: the queue thread's dry reading %.1f ms, %llu commands\n", dry_part_ns / 1e6, (unsigned long long)dry_part_cmds);
     LOG("[vk] split: the 1st list's stretches (%d): %llu-%llu %llu-%llu %llu-%llu %llu-%llu; lists 2-4: %d %d %d\n", split_ng[0],
         (unsigned long long)split_gap[0][0].a0, (unsigned long long)split_gap[0][0].g1, (unsigned long long)split_gap[0][1].a0,
         (unsigned long long)split_gap[0][1].g1, (unsigned long long)split_gap[0][2].a0, (unsigned long long)split_gap[0][2].g1,
@@ -6997,7 +7000,7 @@ static void split_log(void) {
         LOG("[vk] split: second worker: share %.2f %.2f %.2f, translating %.1f ms, draws %llu\n", split_fr2[0], split_fr2[1], split_fr2[2],
             split_ns2 / 1e6, (unsigned long long)split_draws[3]);
     split_ns2 = 0;
-    memset(split_ns, 0, sizeof split_ns);
+    memset(split_ns, 0, sizeof split_ns), dry_part_ns = dry_part_cmds = 0;
     LOG("[vk] split: joins (waited ms): submit %llu (%.1f), journal %llu (%.1f), order point %llu (%.1f), list end %llu (%.1f)\n",
         (unsigned long long)split_why[0][0], split_why[0][1] / 1e6, (unsigned long long)split_why[1][0], split_why[1][1] / 1e6,
         (unsigned long long)split_why[2][0], split_why[2][1] / 1e6, (unsigned long long)split_why[3][0], split_why[3][1] / 1e6);
@@ -7077,6 +7080,7 @@ static void split_decide(Tx *q) {
     if (go) {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);  // (this thread's work so far goes first)
         split_go_ns = SDL_GetTicksNS();
+        dry_go_op = q->op_n;
         tx_split_init(&tx_w, q);
         uint64_t c = q->op_n, g1 = q->op_a0 > c ? q->op_a0 : c;  // (op_a0 here: the stretch's end)
         tx_w.op_cut = q->op_cut = c + 1 + (uint64_t)(split_frac * (double)(g1 - c));

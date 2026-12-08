@@ -715,13 +715,27 @@ static void *rec_thread(void *arg) {
     uint64_t t[NRINGS] = {0};
     const bool check = rc_mode == 1;
     if (rc_mode) LOG("[vk] vkrec: command buffer states checked (%s)\n", check ? "by vkrec" : "as they are put");
+    // The split workers' rings first, and the queue thread's yields to them every 32 commands: a worker waits for its
+    // ring at the end of its part (exec.c split_part_end) and the queue thread waits for the worker there; the queue
+    // thread's own commands are needed only at the submission. SAVAGEWIND_VK_REC_PRIO=0: ring order (0 first, whole).
+    const char *pe = getenv("SAVAGEWIND_VK_REC_PRIO");
+    const bool prio = !pe || atoi(pe) != 0;
+    LOG("[vk] vkrec: workers' rings first: %s\n", prio ? "on" : "off");
     for (;;) {
         bool any = false;
-        for (int k = 0; k < NRINGS; k++) {
+        for (int kk = 0; kk < NRINGS; kk++) {
+            const int k = prio ? NRINGS - 1 - kk : kk;
             VrRing *R = &rings[k];
             if (!R->buf) continue;
             uint64_t h = atomic_load_explicit(&R->head, memory_order_acquire);
+            int nrun = 0;
             while (t[k] != h) {
+                if (prio && k == 0 && (++nrun & 31) == 0) {  // (a worker's ring waiting: it goes first)
+                    bool other = false;
+                    for (int j = 1; j < NRINGS; j++)
+                        if (rings[j].buf && atomic_load_explicit(&rings[j].head, memory_order_relaxed) != t[j]) other = true;
+                    if (other) { atomic_store(&R->tail, t[k]); break; }
+                }
                 any = true;
                 Hdr *e = (Hdr *)(R->buf + t[k] % RING);
                 if (e->op != OP_WRAP) {
