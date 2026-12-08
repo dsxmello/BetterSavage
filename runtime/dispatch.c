@@ -256,6 +256,17 @@ void rt_fatal_trace(void) {
         for (int i = 0; i < 31; i += 4)
             fprintf(stderr, "  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx\n", i, c->x[i], i + 1,
                     c->x[i + 1], i + 2, c->x[i + 2], i + 3, c->x[i + 3]);
+        // the guest's own call chain: its frame records (x29 -> {previous x29, lr}), read only while they climb the
+        // guest stack above sp (the host backtrace stops at the crash handler: the game code has no frame pointer)
+        fprintf(stderr, "guest frames:");
+        uint64_t fp = c->x[29];
+        for (int i = 0; i < 24 && fp >= c->sp && fp - c->sp < (16ull << 20) && !(fp & 7); i++) {
+            uint64_t prev = *(const uint64_t *)(uintptr_t)fp, lr = *(const uint64_t *)(uintptr_t)(fp + 8);
+            fprintf(stderr, " %llx", (unsigned long long)lr);
+            if (prev <= fp) break;
+            fp = prev;
+        }
+        fprintf(stderr, "\n");
     }
     plat_fatal_notice();
     // our crash handler also catches SIGABRT: without this abort() re-entered it forever (a 5 GB log)
