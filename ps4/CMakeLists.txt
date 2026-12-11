@@ -47,6 +47,18 @@ elseif (SW_PGO STREQUAL "use")
     endif ()
     add_compile_options("-fprofile-use=${SW_PGO_PROFILE}"
         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
+    # SW_HOTCOLD (L2): the code the profile calls cold (.text.unlikely, and with ThinLTO the cold blocks split out of
+    # hot functions, .text.split) and hot (.text.hot) each in one place: the OpenOrbis script's one .text rule mixed them
+    option(SW_HOTCOLD "Group hot and cold code (PGO use)" ON)
+    if (SW_HOTCOLD)
+        file(READ "${PS4_LINK_SCRIPT}" _hc_link)
+        string(FIND "${_hc_link}" "*(.text .text.*)" _pos)
+        if (_pos LESS 0)
+            message(FATAL_ERROR "Unexpected ${PS4_LINK_SCRIPT}: no '*(.text .text.*)' rule")
+        endif ()
+        string(REPLACE "*(.text .text.*)" "*(.text.unlikely .text.unlikely.* .text.split .text.split.*)\n\t\t*(.text.hot .text.hot.*)\n\t\t*(.text .text.*)" _hc_link "${_hc_link}")
+        file(WRITE "${PS4_LINK_SCRIPT}" "${_hc_link}")
+    endif ()
 elseif (NOT SW_PGO STREQUAL "")
     message(FATAL_ERROR "SW_PGO must be generate, use or empty")
 endif ()
@@ -217,6 +229,9 @@ if (SW_THINLTO)
     set(SW_THINLTO_JOBS 4 CACHE STRING "ThinLTO backend jobs (memory: ~1-2 GB each)")
     target_link_options(savagewind PRIVATE -z now --thinlto-jobs=${SW_THINLTO_JOBS} -plugin-opt=mcpu=btver2 --lto-O2
         --thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache)
+    if (SW_PGO STREQUAL "use" AND SW_HOTCOLD)
+        target_link_options(savagewind PRIVATE "SHELL:-mllvm -split-machine-functions")
+    endif ()
     add_custom_command(TARGET savagewind POST_BUILD
         COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/elf_static_tls.py $<TARGET_FILE:savagewind> VERBATIM)
 endif ()
