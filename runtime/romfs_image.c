@@ -41,18 +41,28 @@ RomfsImage *romfs_image_open(const char *dir, char *why, size_t why_size) {
     pthread_mutex_init(&img->lock, NULL);
     for (int k = 0; k < OPEN_FILES; k++) img->open[k].fd = -1;
     struct stat sb;
-    char layout_why[256] = "";
-    if (stat(dir, &sb) == 0 && S_ISDIR(sb.st_mode) && romfs_layout(dir, &img->layout, layout_why, sizeof layout_why)) {
-        img->size = img->layout.size;
-        return img;
-    }
-    char bin[1100];
+    char layout_why[256] = "", bin[1100];
     snprintf(bin, sizeof bin, "%s.bin", dir);
-    img->bin_fd = open(bin, O_RDONLY | O_BINARY);
-    if (img->bin_fd >= 0 && fstat(img->bin_fd, &sb) == 0) {
-        img->size = (uint64_t)sb.st_size;
+    int bin_fd = open(bin, O_RDONLY | O_BINARY);
+    uint64_t bin_size = bin_fd >= 0 && fstat(bin_fd, &sb) == 0 ? (uint64_t)sb.st_size : 0;
+    if (stat(dir, &sb) == 0 && S_ISDIR(sb.st_mode) && romfs_layout(dir, &img->layout, layout_why, sizeof layout_why)) {
+        // A dir.bin larger than the folder's image wins: the folder is then a partial copy (the PS4's holds only the
+        // files read outside the image, such as the movies), and its image would lack the game's data.
+        if (bin_size <= img->layout.size) {
+            if (bin_fd >= 0) close(bin_fd);
+            img->size = img->layout.size;
+            return img;
+        }
+        fprintf(stderr, "[romfs] %s lays out %llu MB, %s has %llu MB: reading %s\n", dir,
+                (unsigned long long)(img->layout.size >> 20), bin, (unsigned long long)(bin_size >> 20), bin);
+        romfs_layout_free(&img->layout);
+        memset(&img->layout, 0, sizeof img->layout);
+    }
+    if (bin_size) {
+        img->bin_fd = bin_fd, img->size = bin_size;
         return img;
     }
+    if (bin_fd >= 0) close(bin_fd);
     if (why) snprintf(why, why_size, "%s", layout_why[0] ? layout_why : "no game data folder");
     romfs_image_close(img);
     return NULL;

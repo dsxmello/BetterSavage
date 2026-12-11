@@ -1,0 +1,19 @@
+[package]
+name = "swcore"
+version = "0.1.0"
+edition = "2021"
+
+# no_std (core + alloc): the same static library links into the PC build and the PS4's, whose libc has no Rust std.
+# The OS calls are runtime/swcore_sys.c's.
+[lib]
+crate-type = ["staticlib"]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+lto = true
+codegen-units = 1
+debug = 1

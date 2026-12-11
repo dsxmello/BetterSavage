@@ -26,6 +26,7 @@ case "$PGO" in
     use) pgo_args=(-DSW_PGO=use -DSW_PGO_PROFILE="${PGO_PROFILE:-$SW_PS4_BUILD/pgo/savagewind.profdata}") ;;
     *) echo "PGO must be generate, use or empty" >&2; exit 1 ;;
 esac
+pgo_args+=(-DSW_RUST="${SW_RUST:-0}")  # SW_RUST=1: the Rust core (rust/swcore, ps4/CMakeLists.txt)
 pgo_args+=(-DSW_GEN_OPT="${SW_GEN_OPT:--O2 -fno-vectorize -fno-slp-vectorize}")
 # THINLTO=1: ThinLTO linked by the host's lld (ps4/CMakeLists.txt SW_THINLTO), in a tree of its own. The default with
 # PGO=use (open-world bench, same session: 31.46 fps with the host's lld alone, 33.37 with ThinLTO); THINLTO=0: off.

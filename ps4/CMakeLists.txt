@@ -76,6 +76,12 @@ file(GLOB RT_SRC CONFIGURE_DEPENDS
     ${SW}/runtime/*.c ${SW}/runtime/hle/*.c ${SW}/runtime/services/*.c
     ${SW}/runtime/nvn/*.c ${SW}/runtime/nvn/maxwell/*.c
     ${SW}/runtime/nvn/vulkan/*.c ${SW}/runtime/nvn/vulkan/*.cpp)
+# SW_RUST (ps4/build.sh SW_RUST=1): the Rust core (rust/swcore, no_std, its OS calls in runtime/swcore_sys.c) in place
+# of the C files it replaces: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c).
+option(SW_RUST "Rust core (rust/swcore)" OFF)
+if (SW_RUST)
+    list(REMOVE_ITEM RT_SRC ${SW}/runtime/romfs_image.c ${SW}/runtime/nvn/tegra.c)
+endif ()
 file(GLOB UI_SRC CONFIGURE_DEPENDS ${SW}/runtime/ui/*.mm)
 set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
     ${IMGUI}/backends/imgui_impl_sdl3.cpp ${IMGUI}/backends/imgui_impl_vulkan.cpp)
@@ -182,6 +188,11 @@ target_link_libraries(savagewind PRIVATE
     ${FFMPEG}/lib/libavformat.a ${FFMPEG}/lib/libavcodec.a ${FFMPEG}/lib/libswscale.a ${FFMPEG}/lib/libavutil.a
     ${GLSLANG}/lib/libglslang.a ${GLSLANG}/lib/libglslang-default-resource-limits.a ${GLSLANG}/lib/libglslang.a
     z SceSysmodule SceSystemService SceUserService SceVideoOut ScePad SceAudioOut pthread m)
+if (SW_RUST)
+    add_custom_target(swcore COMMAND ${SW}/rust/swcore/build.sh BYPRODUCTS ${SW}/rust/swcore/libswcore.a USES_TERMINAL)
+    add_dependencies(savagewind swcore)
+    target_link_libraries(savagewind PRIVATE ${SW}/rust/swcore/libswcore.a)
+endif ()
 # The kernel's path calls only take absolute paths (ps4_paths.c).
 if (SW_PGO STREQUAL "generate")
     # The host clang's (Linux) profile runtime; ps4_pgo_runtime.c supplies the few glibc-only entry points it calls.

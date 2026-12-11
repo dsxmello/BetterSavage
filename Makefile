@@ -151,6 +151,12 @@ TRANSLATOR_ID := $(shell cat $(TRANSLATOR_SRCS) | (shasum -a 256 2>/dev/null || 
 SPIRV_ID := $(shell cat runtime/nvn/vulkan/spirv.c | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
 
 RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC))
+# RUST=1: the core pieces written in Rust (rust/swcore, same C ABI, OS calls in runtime/swcore_sys.c) replace their
+# C files: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c)
+ifeq ($(RUST),1)
+SWCORE   := rust/swcore/libswcore.a
+RT_OBJ   := $(filter-out $(B)/rt/romfs_image.o $(B)/rt/nvn/tegra.o,$(RT_OBJ))
+endif
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn -isystem third_party -isystem third_party/stb $(DEPINC) $(OSFLAGS)
 CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn -isystem third_party -Ithird_party/stb $(DEPINC)
 
@@ -198,7 +204,7 @@ $(B)/rt/%.o: runtime/%.m $(RT_HDRS)
 # linked to a temp file, then renamed over: a copy of the game still running keeps its (old) file - relinking in
 # place gets running copies killed by macOS (code signature of the changed pages). The temp file keeps the real name
 # (in a folder of its own): on Windows the import library records the name the game code library loads it by.
-$(EXE): $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(IMGUI_OBJ)
+$(EXE): $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ) $(IMGUI_OBJ) $(SWCORE)
 	@mkdir -p $(dir $@)link
 	$(CXX) -o $(dir $@)link/$(notdir $@) $^ $(LDFLAGS)
 	mv -f $(dir $@)link/$(notdir $@) $@
@@ -354,3 +360,17 @@ build/test_shaders: tools/test_shaders.m runtime/nvn/maxwell/translate.c runtime
 
 build/test_romfs: tools/test_romfs.c runtime/romfs_build.c runtime/romfs_image.c runtime/romfs_build.h runtime/romfs_image.h
 	clang -O1 -Iruntime -o $@ tools/test_romfs.c runtime/romfs_build.c runtime/romfs_image.c -lpthread
+
+# the same checks against the Rust image (rust/swcore)
+build/test_romfs_rust: tools/test_romfs.c runtime/swcore_sys.c runtime/romfs_image.h rust/swcore/libswcore.a
+	clang -O1 -Iruntime -o $@ tools/test_romfs.c runtime/swcore_sys.c rust/swcore/libswcore.a -lpthread
+
+# rust/swcore's Tegra layout against runtime/nvn/tegra.c (its names prefixed ref_)
+TEGRA_REF := $(foreach f,default_block_height_log2 layout_init level layer_size total_size deswizzle swizzle,-Dtegra_$(f)=ref_tegra_$(f))
+build/test_tegra_rust: tools/test_tegra_rust.c runtime/nvn/tegra.c runtime/nvn/tegra.h runtime/nvn/formats.c rust/swcore/libswcore.a
+	@mkdir -p build
+	clang -O1 -Iruntime $(TEGRA_REF) -c runtime/nvn/tegra.c -o build/tegra_ref.o
+	clang -O1 -Iruntime -Iruntime/nvn -o $@ tools/test_tegra_rust.c build/tegra_ref.o runtime/nvn/formats.c runtime/swcore_sys.c rust/swcore/libswcore.a -lpthread
+
+rust/swcore/libswcore.a: $(wildcard rust/swcore/src/*.rs) rust/swcore/Cargo.toml rust/swcore/build.sh
+	rust/swcore/build.sh
