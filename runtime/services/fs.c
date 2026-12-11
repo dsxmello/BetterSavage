@@ -495,18 +495,33 @@ void fs_title_version_patch(void) {
 }
 
 // (measuring) time and bytes the game's reads took (RomFS and files): the "[vk]" line's "romfs" field
-uint64_t g_fs_read_ns, g_fs_read_bytes;
+// g_fs_commit_ns: the part of it spent backing the destination (plat_commit); g_fs_reads[]: RomFS reads by size
+// (<= 4 KB, <= 64 KB, <= 1 MB, more)
+uint64_t g_fs_read_ns, g_fs_read_bytes, g_fs_commit_ns, g_fs_reads[4];
+// A read from the disk lets the thread's core go (kernel_host_work_begin), as the GPU backend's work does: on the
+// PS4's disk a read takes ~100 ms a MB, and holding the core kept that core's other game threads (the frame) waiting.
+// SAVAGEWIND_FS_HOLD_CORE=1: keep holding it (as before).
+static bool fs_free_core(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_FS_HOLD_CORE");
+    return on;
+}
 static ssize_t romfs_read_(uint8_t *dst, uint64_t size, uint64_t off);
 static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
     uint64_t t0 = plat_now_ns();
+    if (fs_free_core()) kernel_host_work_begin();
     ssize_t r = romfs_read_(dst, size, off);
+    if (fs_free_core()) kernel_host_work_end();
     __atomic_add_fetch(&g_fs_read_ns, plat_now_ns() - t0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_fs_read_bytes, size, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_fs_reads[size <= 4096 ? 0 : size <= 65536 ? 1 : size <= 1048576 ? 2 : 3], 1, __ATOMIC_RELAXED);
     return r;
 }
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.
 static ssize_t romfs_read_(uint8_t *dst, uint64_t size, uint64_t off) {
+    uint64_t t0 = plat_now_ns();
     plat_commit((uint64_t)(uintptr_t)dst, size);  // (the kernel writes there: backed first where that is lazy, PS4)
+    __atomic_add_fetch(&g_fs_commit_ns, plat_now_ns() - t0, __ATOMIC_RELAXED);
     if (!ov_n && !npatches) return romfs_image_pread(romfs, dst, size, off);
     uint64_t done = 0;
     while (done < size) {
@@ -645,7 +660,9 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
             memcpy((void *)(uintptr_t)b->addr, f->patched + off, (size_t)n);
         } else {
             uint64_t t0 = plat_now_ns();
+            if (fs_free_core()) kernel_host_work_begin();
             n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+            if (fs_free_core()) kernel_host_work_end();
             __atomic_add_fetch(&g_fs_read_ns, plat_now_ns() - t0, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_fs_read_bytes, (uint64_t)size, __ATOMIC_RELAXED);
         }
