@@ -217,6 +217,7 @@ void vr_CmdBindVertexBuffers(CB_, uint32_t first, uint32_t n, const VkBuffer *b,
 void vr_CmdBindIndexBuffer(CB_, VkBuffer b, VkDeviceSize o, VkIndexType t);
 void vr_CmdCopyBuffer(CB_, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *r);
 void vr_UpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet *w);  // (no copies; vkrec.c)
+void vr_UpdateDescriptorSetWithTemplate(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data, size_t size);
 #undef CB_
 VkResult vr_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi);
 VkResult vr_EndCommandBuffer(VkCommandBuffer cb);

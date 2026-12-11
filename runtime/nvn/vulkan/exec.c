@@ -123,7 +123,7 @@ typedef struct Tx {
         VkDeviceSize voff[17];
     } dc;  // command buffer state draw_ recorded last
     uint64_t dyn_epoch, key_gen, setc_gen;
-    void *mem[15];  // per-draw memos (tx_mem)
+    void *mem[16];  // per-draw memos (tx_mem)
     // (P3: what a context records into and allocates from, so a second one can translate on another thread)
     int ctx;                      // 0: the queue thread's, 1: the worker's (its submission goes before: vk_submit_extra)
     VkCommandPool cpool;          // the worker's (a pool is used by one thread at a time); ctx 0: g_vk.pool
@@ -259,6 +259,8 @@ static uint64_t stat_wait_ns, stat_flushes;
 // SAVAGEWIND_VK_PROF=1: render-thread time per category in the fps log (exec = whole command lists, draw = draw(),
 // sets = descriptor sets incl. cbuf copies, vtx = index scan + vertex copies, submit = vkQueueSubmit2)
 static int prof = -1;
+static void set_layout_destroy(VkDescriptorSetLayout l);  // (L15: its update template goes too)
+static inline uint64_t mum64(uint64_t a, uint64_t b);
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
 static uint64_t cum_exec, cum_wait, cum_submits;  // (profiling) never reset: hitch log
@@ -2068,7 +2070,7 @@ static StageBuild *stage_build(const ShaderInfo *si, int stage, const char *name
             pthread_mutex_unlock(&stage_lock);
             vkDestroyShaderModule(g_vk.dev, b->m, NULL);
             if (b->lib_layout) vkDestroyPipelineLayout(g_vk.dev, b->lib_layout, NULL);
-            if (b->set_layout) vkDestroyDescriptorSetLayout(g_vk.dev, b->set_layout, NULL);
+            if (b->set_layout) set_layout_destroy(b->set_layout);
             free(b);
             return o;
         }
@@ -2195,7 +2197,7 @@ static const ProgBuild *prog_build(const ShaderInfo *vi, const ShaderInfo *fi, b
     if (o) {  // (another thread built it meanwhile)
         vkDestroyPipelineLayout(g_vk.dev, b->layout, NULL);
         if (b->set_layout[0] != v->set_layout)
-            for (int i = 0; i < 2; i++) vkDestroyDescriptorSetLayout(g_vk.dev, b->set_layout[i], NULL);
+            for (int i = 0; i < 2; i++) set_layout_destroy(b->set_layout[i]);
         free(b);
         return o;
     }
@@ -3628,6 +3630,9 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
 // (VK_EXT_external_memory_host), zero-copy like metal.m's g_guest_buffer, so compute results land in guest
 // memory. The import pins its pages, so it covers only the heap the game set up (SetHeapSize), made on first use.
 // SAVAGEWIND_VK_NO_GMEM=1: no import, reads return zero.
+// (L9) bumped when anything a descriptor set may point at goes away: an image or view (textures.c defer), the
+// imported heap. The sets kept across submissions (set_finish's psets) are good only for the generation they were made in.
+_Atomic uint32_t vk_set_gen = 1;
 static VkBuffer gmem_buf;
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
@@ -3659,6 +3664,7 @@ static bool gmem_import(uint64_t size) {
         vk_wait_seq(submit_seq);
         vk_dyn_forget();  // (a new buffer may get the old handle: nothing recorded may be taken as still bound)
         setc_gen++;
+        vk_set_gen++;
         vkDestroyBuffer(g_vk.dev, gmem_buf, NULL);
         vkFreeMemory(g_vk.dev, gmem_mem, NULL);
     }
@@ -3903,7 +3909,7 @@ static inline bool lag_copy(void) {
 
 // A constant buffer read in place (ubo_direct_on), or false: copy it
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
-    if (!ubo_direct_on() || addr % g_vk.props.limits.minUniformBufferOffsetAlignment || uubs_overlaps(addr, addr + size)
+    if (!ubo_direct_on() || (addr & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || uubs_overlaps(addr, addr + size)  // (a power of two, Vulkan spec: no 64-bit division a draw)
         || lag_copy())
         return false;
     VkBuffer b;
@@ -3974,6 +3980,7 @@ void vk_exec_reset(void) {
     g_cs_n = 0;
     gcopy_gen++;
     if (gmem_buf) {
+        vk_set_gen++;
         vkDestroyBuffer(g_vk.dev, gmem_buf, NULL);
         vkFreeMemory(g_vk.dev, gmem_mem, NULL);
         gmem_buf = VK_NULL_HANDLE;
@@ -4066,6 +4073,125 @@ typedef SetEnt *TxM_setc;
 typedef struct { VkDescriptorSetLayout layout; uint64_t seq; uint32_t n; VkDescriptorSet set; uint64_t key[MAX_BIND][4]; } TxM_setl[SETL_SLOTS];
 #define setl (*(TxM_setl *)tx_mem(13, sizeof(TxM_setl)))  // (per translation context)
 
+// (L9) Sets kept across submissions: the per-submission table above starts empty every submission, and the same
+// material sets came back every frame to be allocated and written again. These live in pools of their own, reset only
+// once full and done with; an entry is good for one vk_set_gen (nothing it points at destroyed since) and one life of
+// its pool. SAVAGEWIND_VK_PSETS=0: off.
+#define PSET_TAB 8192
+#define PSET_POOLS 16
+typedef struct { uint64_t hash, hash2; VkDescriptorSetLayout layout; VkDescriptorSet set; uint32_t n, gen, epoch; int16_t pool; uint64_t sgen; } PSetEnt;
+typedef struct {
+    PSetEnt tab[PSET_TAB];
+    struct { VkDescriptorPool pool; uint64_t retire_seq; uint32_t epoch; bool retired; } p[PSET_POOLS];
+    int np, cur;
+} TxM_psets;
+#define psets (*(TxM_psets *)tx_mem(15, sizeof(TxM_psets)))  // (per translation context)
+static bool psets_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_VK_PSETS") || atoi(getenv("SAVAGEWIND_VK_PSETS")) != 0;
+    return on;
+}
+static VkDescriptorSet pset_alloc(TxM_psets *ps, VkDescriptorSetLayout layout, int *pi) {
+    for (;;) {
+        if (ps->np && ps->cur >= 0) {
+            VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                              .descriptorPool = ps->p[ps->cur].pool, .descriptorSetCount = 1, .pSetLayouts = &layout};
+            VkDescriptorSet set;
+            if (vkAllocateDescriptorSets(g_vk.dev, &ai, &set) == VK_SUCCESS) { *pi = ps->cur; return set; }
+            ps->p[ps->cur].retired = true;  // full: its sets stay usable until this submission, reset once it is done
+            ps->p[ps->cur].retire_seq = vk_pending_seq();
+        }
+        uint64_t done = vk_completed_seq();
+        int pick = -1;
+        for (int i = 0; i < ps->np && pick < 0; i++)
+            if (ps->p[i].retired && ps->p[i].retire_seq <= done) {
+                vkResetDescriptorPool(g_vk.dev, ps->p[i].pool, 0);
+                ps->p[i].epoch++;
+                ps->p[i].retired = false;
+                pick = i;
+            }
+        if (pick < 0) {
+            if (ps->np == PSET_POOLS) { ps->cur = -1; return VK_NULL_HANDLE; }  // (all still in use: per-submission sets)
+            const uint32_t q = g_tx->ctx ? 4 : 1;
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768 / q}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384 / q},
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768 / q},
+                                            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 / q}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4096 / q},
+                                            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 / q}};
+            VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192 / q,
+                                             .poolSizeCount = 6, .pPoolSizes = sizes};
+            if (vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &ps->p[ps->np].pool) != VK_SUCCESS) { ps->cur = -1; return VK_NULL_HANDLE; }
+            ps->p[ps->np].epoch = 1;
+            ps->p[ps->np].retired = false;
+            pick = ps->np++;
+        }
+        ps->cur = pick;
+    }
+}
+
+// (L15) A set's writes as one update template per layout (its bindings in the order stage_set writes them): the
+// recording thread runs vkUpdateDescriptorSetWithTemplate over 24 bytes a descriptor instead of the general writes, and
+// the ring carries those bytes only. Templates are shared by the translating threads (made under a lock, on a new
+// set only); a layout destroyed takes its template along once the work already put has run. SAVAGEWIND_VK_TEMPLATES=0: off.
+#define TMPL_TAB 1024
+static struct { VkDescriptorSetLayout layout; uint64_t sig; uint32_t n; VkDescriptorUpdateTemplate t; } tmpl_tab[TMPL_TAB];
+static struct { VkDescriptorUpdateTemplate t; uint64_t seq; } *tmpl_dead;
+static int ntmpl_dead, cap_tmpl_dead;
+static pthread_mutex_t tmpl_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool templates_on(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("SAVAGEWIND_VK_TEMPLATES") || atoi(getenv("SAVAGEWIND_VK_TEMPLATES")) != 0;
+    return on;
+}
+static void set_layout_destroy(VkDescriptorSetLayout l) {
+    if (templates_on()) {
+        pthread_mutex_lock(&tmpl_lock);
+        for (int i = 0; i < TMPL_TAB; i++)
+            if (tmpl_tab[i].layout == l && tmpl_tab[i].t) {
+                if (ntmpl_dead == cap_tmpl_dead) { cap_tmpl_dead = cap_tmpl_dead ? cap_tmpl_dead * 2 : 64; tmpl_dead = realloc(tmpl_dead, cap_tmpl_dead * sizeof *tmpl_dead); }
+                tmpl_dead[ntmpl_dead].t = tmpl_tab[i].t;
+                tmpl_dead[ntmpl_dead++].seq = vk_pending_seq();
+                memset(&tmpl_tab[i], 0, sizeof tmpl_tab[i]);
+            }
+        pthread_mutex_unlock(&tmpl_lock);
+    }
+    vkDestroyDescriptorSetLayout(g_vk.dev, l, NULL);
+}
+// The template for these writes (each one descriptor, image or buffer info), or none.
+static VkDescriptorUpdateTemplate set_template(VkDescriptorSetLayout layout, const VkWriteDescriptorSet *w, int n) {
+    uint64_t sig = 0x9E3779B97F4A7C15ull * (uint64_t)n;
+    for (int i = 0; i < n; i++) {
+        if (w[i].descriptorCount != 1 || w[i].pNext || w[i].pTexelBufferView || (!w[i].pImageInfo == !w[i].pBufferInfo)) return VK_NULL_HANDLE;
+        sig = mum64(sig ^ (w[i].dstBinding | (uint64_t)w[i].descriptorType << 32 | (uint64_t)!!w[i].pImageInfo << 63), 0xC2B2AE3D27D4EB4Full);
+    }
+    uint64_t lh = (uint64_t)(uintptr_t)layout;
+    uint32_t k = (uint32_t)((lh >> 4) ^ (lh >> 14) ^ sig) & (TMPL_TAB - 1);
+    pthread_mutex_lock(&tmpl_lock);
+    VkDescriptorUpdateTemplate t = VK_NULL_HANDLE;
+    for (int probe = 0; probe < 8; probe++, k = (k + 1) & (TMPL_TAB - 1)) {
+        if (tmpl_tab[k].layout == layout && tmpl_tab[k].sig == sig && tmpl_tab[k].n == (uint32_t)n) { t = tmpl_tab[k].t; break; }
+        if (tmpl_tab[k].t) continue;
+        // a free slot: make it (and let go the templates of destroyed layouts that nothing put can still use)
+        uint64_t done = vk_completed_seq();
+        int m = 0;
+        for (int i = 0; i < ntmpl_dead; i++)
+            if (tmpl_dead[i].seq <= done) vkDestroyDescriptorUpdateTemplate(g_vk.dev, tmpl_dead[i].t, NULL);
+            else tmpl_dead[m++] = tmpl_dead[i];
+        ntmpl_dead = m;
+        VkDescriptorUpdateTemplateEntry e[MAX_BIND];
+        for (int i = 0; i < n; i++)
+            e[i] = (VkDescriptorUpdateTemplateEntry){.dstBinding = w[i].dstBinding, .descriptorCount = 1, .descriptorType = w[i].descriptorType,
+                                                     .offset = (size_t)i * 24, .stride = 24};
+        VkDescriptorUpdateTemplateCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO, .descriptorUpdateEntryCount = (uint32_t)n,
+                                                   .pDescriptorUpdateEntries = e, .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+                                                   .descriptorSetLayout = layout};
+        if (vkCreateDescriptorUpdateTemplate(g_vk.dev, &ci, NULL, &t) != VK_SUCCESS) t = VK_NULL_HANDLE;
+        else { tmpl_tab[k].layout = layout; tmpl_tab[k].sig = sig; tmpl_tab[k].n = (uint32_t)n; tmpl_tab[k].t = t; }
+        break;
+    }
+    pthread_mutex_unlock(&tmpl_lock);
+    return t;
+}
+
 // A 64x64 multiply folded to 64 bits (both halves of the product mixed in one mul).
 static inline uint64_t mum64(uint64_t a, uint64_t b) {
     unsigned __int128 r = (unsigned __int128)a * b;
@@ -4122,9 +4248,39 @@ static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescripto
             return e->set;
         }
     }
-    VkDescriptorSet ds = vk_alloc_set(layout);
-    for (int i = 0; i < n; i++) w[i].dstSet = ds;
-    if (n) vr_UpdateDescriptorSets(g_vk.dev, (uint32_t)n, w);  // (on the recording thread: vkrec.c)
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    PSetEnt *pe = NULL;
+    int ppool = -1;
+    if (e && psets_on()) {
+        TxM_psets *ps = &psets;
+        if (!ps->np) ps->cur = -1;
+        pe = &ps->tab[(h ^ (h >> 29)) & (PSET_TAB - 1)];
+        uint32_t gen = vk_set_gen;
+        if (pe->gen == gen && pe->sgen == setc_gen && pe->hash == h && pe->hash2 == h2 && pe->layout == layout && pe->n == (uint32_t)n &&
+            pe->pool >= 0 && !ps->p[pe->pool].retired && ps->p[pe->pool].epoch == pe->epoch) {
+            stat_sets_reused++;
+            e->seq = seq; e->hash = h; e->hash2 = h2; e->layout = layout; e->set = pe->set; e->n = (uint32_t)n;
+            l->set = pe->set;
+            return pe->set;
+        }
+        ds = pset_alloc(ps, layout, &ppool);
+    }
+    if (!ds) { ds = vk_alloc_set(layout); pe = NULL; }
+    VkDescriptorUpdateTemplate tm = n && templates_on() ? set_template(layout, w, n) : VK_NULL_HANDLE;
+    if (tm) {
+        _Static_assert(sizeof(VkDescriptorImageInfo) == 24 && sizeof(VkDescriptorBufferInfo) == 24, "template stride");
+        uint8_t data[MAX_BIND * 24];
+        for (int i = 0; i < n; i++) memcpy(data + i * 24, w[i].pImageInfo ? (const void *)w[i].pImageInfo : (const void *)w[i].pBufferInfo, 24);
+        vr_UpdateDescriptorSetWithTemplate(g_vk.dev, ds, tm, data, (size_t)n * 24);  // (on the recording thread: vkrec.c)
+    } else {
+        for (int i = 0; i < n; i++) w[i].dstSet = ds;
+        if (n) vr_UpdateDescriptorSets(g_vk.dev, (uint32_t)n, w);  // (on the recording thread: vkrec.c)
+    }
+    if (pe) {
+        TxM_psets *ps = &psets;
+        *pe = (PSetEnt){.hash = h, .hash2 = h2, .layout = layout, .set = ds, .n = (uint32_t)n, .gen = vk_set_gen,
+                        .epoch = ps->p[ppool].epoch, .pool = (int16_t)ppool, .sgen = setc_gen};
+    }
     if (e) {
         e->seq = vk_pending_seq() + (setc_gen << 40);  // (the set lives in this submission's pools)
         e->hash = h; e->hash2 = h2; e->layout = layout; e->set = ds; e->n = (uint32_t)n;
@@ -4659,7 +4815,7 @@ bool vk_pso_warm_stage(const ShaderInfo *si, int stage) {
         else ok = false;
     }
     vkDestroyPipelineLayout(g_vk.dev, b.lib_layout, NULL);
-    vkDestroyDescriptorSetLayout(g_vk.dev, b.set_layout, NULL);
+    set_layout_destroy(b.set_layout);
     vkDestroyShaderModule(g_vk.dev, b.m, NULL);
     return ok;
 }
@@ -4684,7 +4840,7 @@ bool vk_pso_warm_compute(const ShaderInfo *si, const uint32_t local[3]) {
     if (ok) vk_pipeline_cache_note(false);
     if (ok) vkDestroyPipeline(g_vk.dev, p, NULL);
     vkDestroyPipelineLayout(g_vk.dev, l, NULL);
-    vkDestroyDescriptorSetLayout(g_vk.dev, sl[0], NULL);
+    set_layout_destroy(sl[0]);
     vkDestroyShaderModule(g_vk.dev, m, NULL);
     return ok;
 }
@@ -4734,7 +4890,7 @@ bool vk_pso_warm(const ShaderInfo *vi, const ShaderInfo *fi, const uint8_t attr_
         ok = create_pipeline_in(&s, v, f, l, g_vk.pcache, &p) == VK_SUCCESS;
         if (ok) vkDestroyPipeline(g_vk.dev, p, NULL);
         vkDestroyPipelineLayout(g_vk.dev, l, NULL);
-        for (int i = 0; i < 2; i++) vkDestroyDescriptorSetLayout(g_vk.dev, sl[i], NULL);
+        for (int i = 0; i < 2; i++) set_layout_destroy(sl[i]);
     }
     if (v) vkDestroyShaderModule(g_vk.dev, v, NULL);
     if (f) vkDestroyShaderModule(g_vk.dev, f, NULL);

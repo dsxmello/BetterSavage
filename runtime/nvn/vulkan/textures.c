@@ -412,6 +412,8 @@ static void defer(Dead d) {
     if (ndead == cap_dead) { cap_dead = cap_dead ? cap_dead * 2 : 256; dead = realloc(dead, cap_dead * sizeof *dead); }
     d.seq = vk_pending_seq();
     dead[ndead++] = d;
+    extern _Atomic uint32_t vk_set_gen;
+    vk_set_gen++;  // (exec.c set_finish: sets kept across submissions may point at it)
 }
 
 void vk_defer_image(VkImage img, VmaAllocation mem) { defer((Dead){.img = img, .mem = mem}); }

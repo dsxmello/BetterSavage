@@ -31,7 +31,7 @@ enum {
     OP_SetDepthBiasEnable, OP_SetDepthBias, OP_SetCullMode, OP_SetBlendConstants, OP_CopyImage, OP_ClearColorImage,
     OP_ClearAttachments, OP_BindVertexBuffers, OP_ResolveImage, OP_EndQuery, OP_DrawIndexed, OP_Dispatch,
     OP_ClearDepthStencilImage, OP_BindIndexBuffer, OP_BeginQuery, OP_CopyBuffer, OP_BeginCommandBuffer,
-    OP_EndCommandBuffer, OP_QueueSubmit2, OP_UpdateDescriptorSets,
+    OP_EndCommandBuffer, OP_QueueSubmit2, OP_UpdateDescriptorSets, OP_UpdateDescriptorSetWithTemplate,
 };
 typedef struct { uint32_t op, size; } Hdr;  // size: the whole entry, a multiple of 16
 
@@ -44,6 +44,7 @@ typedef struct {
     _Alignas(64) uint8_t *buf;
     _Atomic uint64_t head;        // bytes put (never wrap: the position is % RING)
     uint64_t put_at;              // (producer) the entry being written ends here once committed
+    uint64_t checked_at;          // (producer) where rec_commit last looked for a sleeping consumer
     _Alignas(64) _Atomic uint64_t tail;  // bytes run
     _Atomic uint64_t slept_at;    // (consumer) where it caught up when it went to sleep
 } VrRing;
@@ -165,7 +166,13 @@ static void *rec_begin(uint32_t op, size_t n) {
 #define WAKE_BYTES (16u << 10)
 static void rec_commit(void) {
     if (rc_mode == 2) { pthread_mutex_lock(&rc_mu); cb_check((int)(r_cur - rings), r_last->op, r_last + 1); pthread_mutex_unlock(&rc_mu); }
-    atomic_store(&r_head, put_at);  // (seq_cst: against the consumer's going to sleep)
+    // (L14) a release store (a plain mov on x86); the full fence against the consumer's going to sleep only once
+    // every WAKE_BYTES / 4, when a wake could be due: a seq_cst store (xchg) for every command was the dear part. A
+    // consumer that slept in between sees the work at its 1 ms timed wait at the latest; vr_sync wakes it itself.
+    atomic_store_explicit(&r_head, put_at, memory_order_release);
+    if (put_at - r_cur->checked_at < WAKE_BYTES / 4) return;  // (every 16 KB woke the consumer up to twice as late: 4 KB)
+    r_cur->checked_at = put_at;
+    atomic_thread_fence(memory_order_seq_cst);
     if (atomic_load(&r_sleeping) && put_at - atomic_load_explicit(&r_slept_at, memory_order_relaxed) >= WAKE_BYTES) wake();
 }
 
@@ -528,6 +535,15 @@ void vr_UpdateDescriptorSets(VkDevice d, uint32_t n, const VkWriteDescriptorSet 
     rec_commit();
 }
 
+typedef struct { VkDevice d; VkDescriptorSet set; VkDescriptorUpdateTemplate t; } UpdateDescriptorSetWithTemplateA;  // + the data
+void vr_UpdateDescriptorSetWithTemplate(VkDevice d, VkDescriptorSet set, VkDescriptorUpdateTemplate t, const void *data, size_t size) {
+    if (!vr_enabled()) { vkUpdateDescriptorSetWithTemplate(d, set, t, data); return; }
+    UpdateDescriptorSetWithTemplateA *a = rec_begin(OP_UpdateDescriptorSetWithTemplate, sizeof *a + A8(size));
+    *a = (UpdateDescriptorSetWithTemplateA){d, set, t};
+    memcpy(a + 1, data, size);
+    rec_commit();
+}
+
 // ---------------------------------------------------------------- command buffers and submits
 // Beginning and ending a command buffer, and a submit that only signals the timeline (the submissions of a frame but
 // its last), go into the ring too: each waited for the ring to empty, ~6% of the PS4's queue thread in the open world
@@ -590,6 +606,7 @@ static void run(uint32_t op, void *p) {
     case OP_CopyBufferToImage: { ARG(BufImgA); vkCmdCopyBufferToImage(a->cb, a->buf, a->img, a->lay, a->n, a->r); break; }
     case OP_CopyBuffer: { ARG(BufBufA); vkCmdCopyBuffer(a->cb, a->src, a->dst, a->n, a->r); break; }
     case OP_UpdateDescriptorSets: { ARG(UpdateDescriptorSetsA); vkUpdateDescriptorSets(a->d, a->n, a->w, 0, NULL); break; }
+    case OP_UpdateDescriptorSetWithTemplate: { ARG(UpdateDescriptorSetWithTemplateA); vkUpdateDescriptorSetWithTemplate(a->d, a->set, a->t, a + 1); break; }
     case OP_BeginCommandBuffer: {
         ARG(BeginCommandBufferA);
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = a->flags};
@@ -674,7 +691,7 @@ static uint64_t cb_n;
 static void cb_check(int k, uint32_t op, void *p) {
     static const char *names[] = {"?", "recording", "ended"};
     cb_n++;
-    if (op == OP_UpdateDescriptorSets) return;
+    if (op == OP_UpdateDescriptorSets || op == OP_UpdateDescriptorSetWithTemplate) return;
     if (op == OP_QueueSubmit2) {
         QueueSubmit2A *a = p;
         for (uint32_t i = 0; i < a->ncb; i++) {
