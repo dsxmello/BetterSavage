@@ -422,3 +422,58 @@ void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {
 }
 
 void crash_handler_install(void) { plat_crash_handler_install(); }
+
+// (diagnosis, 01.82) the load crashes read a string-pointer table entry 0x0004'00xx'xxxx'xxx0: the generated loads of
+// those tables call this. A bad entry: log it, its neighbours, then watch it for 50 ms - does another thread finish it?
+bool kernel_guest_mapped(uint64_t a, uint64_t n);
+uint64_t rt_diag_ptr(uint64_t ea, uint64_t v, uint64_t pc) {
+    if (__builtin_expect(!(v >> 40), 1)) return v;
+    const volatile uint64_t *p = (const volatile uint64_t *)(uintptr_t)ea;
+    fprintf(stderr, "[badptr] %.6f pc %llx entry %llx = %llx thread %x; around:", plat_now_ns() / 1e9,
+            (unsigned long long)pc, (unsigned long long)ea, (unsigned long long)v, kernel_current_thread_handle());
+    for (int i = -4; i < 8; i++) fprintf(stderr, " %llx", (unsigned long long)p[i]);
+    uint64_t m = v & 0xffffffffffull, t0 = plat_now_ns(), now = v;
+    if (kernel_guest_mapped(m, 0x40)) {
+        const unsigned char *s = (const unsigned char *)(uintptr_t)m;
+        fprintf(stderr, "; masked -> u16 %u \"%.40s\"", *(const uint16_t *)s, (const char *)s + 2);
+    }
+    fprintf(stderr, "\n");
+    while (plat_now_ns() - t0 < 50000000ull) {
+        uint64_t w = *p;
+        if (w != now) {
+            fprintf(stderr, "[badptr] +%.3f ms entry now %llx\n", (plat_now_ns() - t0) / 1e6, (unsigned long long)w);
+            now = w;
+            if (!(w >> 40)) break;
+        }
+    }
+    if (now == v) fprintf(stderr, "[badptr] unchanged after 50 ms\n");
+    return now;
+}
+
+// (diagnosis, 01.83) sead::ExpHeap allocations through the game's operator new (f_7000e8c250): which threads use each
+// heap, with or without its lock, and on which core token. Logs each new (heap, thread) pair: a heap used without its
+// lock by threads that don't share a core token is a race the core tokens don't cover.
+void rt_diag_heap(Cpu *c, uint64_t heap, uint64_t lock) {
+    enum { HEAPS = 1 << 14, USERS = 8 };  // (open addressing by heap address; full: not tracked)
+    static struct { uint64_t heap; int n; uint32_t th[USERS]; int core[USERS]; } tab[HEAPS];
+    static int busy, nlines;
+    uint32_t th = kernel_current_thread_handle();
+    while (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {}
+    unsigned h = (unsigned)((heap * 0x9E3779B97F4A7C15ull) >> 50), probes = 0;
+    while (tab[h].heap && tab[h].heap != heap && probes++ < 64) h = (h + 1) & (HEAPS - 1);
+    if (probes <= 64) {
+        tab[h].heap = heap;
+        int u = 0;
+        while (u < tab[h].n && tab[h].th[u] != th) u++;
+        if (u == tab[h].n && u < USERS) {
+            tab[h].th[u] = th, tab[h].core[u] = c->core_held, tab[h].n++;
+            if (tab[h].n > 1 && nlines++ < 400) {  // (a 2nd thread on the heap: the only lines that matter)
+                fprintf(stderr, "[heapuse] %.3f heap %llx %s thread %x core %d (users:", plat_now_ns() / 1e9,
+                        (unsigned long long)heap, lock ? "locked" : "UNLOCKED", th, c->core_held);
+                for (int i = 0; i < tab[h].n; i++) fprintf(stderr, " %x/c%d", tab[h].th[i], tab[h].core[i]);
+                fprintf(stderr, ")\n");
+            }
+        }
+    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}

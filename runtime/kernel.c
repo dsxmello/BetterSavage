@@ -1551,6 +1551,7 @@ static bool guest_mapped(uint64_t a, uint64_t n) {
         if (a >= regions[i].addr && a + n <= regions[i].addr + regions[i].size) return true;
     return false;
 }
+bool kernel_guest_mapped(uint64_t a, uint64_t n) { return guest_mapped(a, n); }  // (dispatch.c: rt_diag_ptr)
 
 // The current guest thread's lr and frame-record chain as of its last call boundary (dispatch.c, SAVAGEWIND_WATCH:
 // who called the memcpy that wrote a watched range).

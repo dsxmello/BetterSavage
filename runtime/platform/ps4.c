@@ -716,6 +716,7 @@ typedef struct {
 } Ps4MContext;
 #define PS4_MCONTEXT(ctx) ((Ps4MContext *)((char *)(ctx) + 0x40))
 
+uint32_t kernel_current_thread_handle(void);  // (rt.h)
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     Ps4MContext *mc = PS4_MCONTEXT(ctx);
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
@@ -736,6 +737,14 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     fprintf(stderr, "[plat] fault at %llx, pc %llx (eboot+%llx), %llu MB of guest memory backed\n",
             (unsigned long long)fa, (unsigned long long)pc, (unsigned long long)(pc - 0x400000),
             (unsigned long long)(atomic_load(&g_backed) >> 20));
+    // (the host registers: a load through a non-canonical pointer (#GP) reports the pc as its address, the pointer is
+    // in one of these)
+    fprintf(stderr, "[plat] rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx rbp %llx r8 %llx r9 %llx r10 %llx r11 %llx "
+            "r12 %llx r13 %llx r14 %llx r15 %llx thread %x\n", (unsigned long long)mc->rax, (unsigned long long)mc->rbx,
+            (unsigned long long)mc->rcx, (unsigned long long)mc->rdx, (unsigned long long)mc->rsi, (unsigned long long)mc->rdi,
+            (unsigned long long)mc->rbp, (unsigned long long)mc->r8, (unsigned long long)mc->r9, (unsigned long long)mc->r10,
+            (unsigned long long)mc->r11, (unsigned long long)mc->r12, (unsigned long long)mc->r13, (unsigned long long)mc->r14,
+            (unsigned long long)mc->r15, kernel_current_thread_handle());
     walk_frames(mc->rbp, sp, 1);
     rt_fault_report(what, fa, pc, lr);
 }
