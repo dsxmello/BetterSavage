@@ -81,11 +81,11 @@ void output_scale(double dw, double dh, bool reshape_allowed, OutScale *o) {
     double out_div = 1.0, scene_div = upscale_factor();
 #endif
 #ifdef __ORBIS__
-    // PS4, upscaler off: the 3D scene at the Switch's own 1600x900 (the game composites it into the 1080p image, HUD
-    // at 1080p), for the GPU's time. SAVAGEWIND_PS4_SCENE_1080=1: the scene at 1080 lines as elsewhere.
-    static int scene1080 = -1;
-    if (scene1080 < 0) scene1080 = getenv("SAVAGEWIND_PS4_SCENE_1080") != NULL;
-    if (scene_div == 1.0 && !scene1080) scene_div = 1080.0 / SCENE_LINES;
+    // PS4: the 3D scene at 1080 lines as elsewhere (01.92: the GPU isn't the limit, wait 0 ms).
+    // SAVAGEWIND_PS4_SCENE_900=1: at the Switch's own 1600x900 (composited into the 1080p image), for the GPU's time.
+    static int scene900 = -1;
+    if (scene900 < 0) scene900 = getenv("SAVAGEWIND_PS4_SCENE_900") != NULL;
+    if (scene_div == 1.0 && scene900) scene_div = 1080.0 / SCENE_LINES;
 #endif
     double h = forced > 0 ? forced : (reshape ? dh / 1080.0 : fit) / out_div;
     h = fmax(h, 0.1);  // (a tiny window)

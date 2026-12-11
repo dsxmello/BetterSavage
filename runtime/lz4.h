@@ -5,6 +5,11 @@
 #include <string.h>
 
 // Bytes written to dst; less than dstlen when src is short or damaged.
+#if defined(SW_RUST) && !defined(SW_LZ4_C)
+// SW_RUST: rust/swcore/src/lz4.rs (every read checked; the C one below reads past src on damaged data)
+size_t sw_lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen);
+#define lz4_decompress sw_lz4_decompress
+#else
 static inline size_t lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *dst, size_t dstlen) {
     const uint8_t *s = src, *se = src + srclen;
     uint8_t *d = dst, *de = dst + dstlen;
@@ -27,3 +32,4 @@ static inline size_t lz4_decompress(const uint8_t *src, size_t srclen, uint8_t *
     }
     return d - dst;
 }
+#endif

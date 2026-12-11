@@ -152,12 +152,16 @@ SPIRV_ID := $(shell cat runtime/nvn/vulkan/spirv.c | (shasum -a 256 2>/dev/null 
 
 RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC))
 # RUST=1: the core pieces written in Rust (rust/swcore, same C ABI, OS calls in runtime/swcore_sys.c) replace their
-# C files: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c)
+# C files: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c), and the shader archive
+# parsers of nvn/shader_archive.c (-DSW_RUST)
 ifeq ($(RUST),1)
 SWCORE   := rust/swcore/libswcore.a
 RT_OBJ   := $(filter-out $(B)/rt/romfs_image.o $(B)/rt/nvn/tegra.o,$(RT_OBJ))
 endif
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn -isystem third_party -isystem third_party/stb $(DEPINC) $(OSFLAGS)
+ifeq ($(RUST),1)
+RTFLAGS  += -DSW_RUST  # (nvn/shader_archive.c: its parsers from rust/swcore)
+endif
 CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn -isystem third_party -Ithird_party/stb $(DEPINC)
 
 all: $(EXE) $(CONFIG_EXE) $(if $(strip $(GEN_SRC)),$(GAMELIB))  # (GEN_SRC is a space when there is no generated/)
@@ -371,6 +375,20 @@ build/test_tegra_rust: tools/test_tegra_rust.c runtime/nvn/tegra.c runtime/nvn/t
 	@mkdir -p build
 	clang -O1 -Iruntime $(TEGRA_REF) -c runtime/nvn/tegra.c -o build/tegra_ref.o
 	clang -O1 -Iruntime -Iruntime/nvn -o $@ tools/test_tegra_rust.c build/tegra_ref.o runtime/nvn/formats.c runtime/swcore_sys.c rust/swcore/libswcore.a -lpthread
+
+# rust/swcore's shader archive parsers against nvn/shader_archive.c's, over the game's RomFS (its names prefixed ref_;
+# maxwell_binary_size stubbed in the test: the same in both)
+SA_NAMES := shader_code_hash shader_archive_scan shader_archive_find shader_archive_free
+build/test_shader_archive_rust: tools/test_shader_archive_rust.c runtime/nvn/shader_archive.c runtime/swcore_sys.c rust/swcore/libswcore.a
+	@mkdir -p build
+	clang -O1 -Iruntime -Iruntime/nvn $(foreach f,$(SA_NAMES),-D$(f)=ref_$(f)) -c runtime/nvn/shader_archive.c -o build/sa_ref.o
+	clang -O1 -Iruntime -Iruntime/nvn -DSW_RUST -c runtime/nvn/shader_archive.c -o build/sa_rust.o
+	clang -O1 -Iruntime -Iruntime/nvn -o $@ tools/test_shader_archive_rust.c build/sa_ref.o build/sa_rust.o runtime/swcore_sys.c rust/swcore/libswcore.a -lpthread
+
+# rust/swcore's LZ4 against runtime/lz4.h's, over the game's NSO segments
+build/test_lz4_rust: tools/test_lz4_rust.c runtime/lz4.h runtime/swcore_sys.c rust/swcore/libswcore.a
+	@mkdir -p build
+	clang -O1 -Iruntime -o $@ tools/test_lz4_rust.c runtime/swcore_sys.c rust/swcore/libswcore.a -lpthread
 
 rust/swcore/libswcore.a: $(wildcard rust/swcore/src/*.rs) rust/swcore/Cargo.toml rust/swcore/build.sh
 	rust/swcore/build.sh

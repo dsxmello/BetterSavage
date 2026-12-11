@@ -593,6 +593,9 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
                 if (getenv("SAVAGEWIND_LOG_FILES")) LOG("[fs] read %s\n", path);
             }
         }
+        static int trace = -1;  // (SAVAGEWIND_LOG_READS=1: every read, offset and size - the read cache's question)
+        if (trace < 0) trace = getenv("SAVAGEWIND_LOG_READS") != NULL;
+        if (trace) LOG("[fs] rd %llx %llx\n", (unsigned long long)off, (unsigned long long)size);
         static uint64_t reads, bytes;
         reads++;
         bytes += size;

@@ -248,7 +248,31 @@ static void sarc(SaSet *set, const char *path, const uint8_t *d, size_t n, int d
     #undef R32
 }
 
+#ifdef SW_RUST
+// SW_RUST: the parsers above in Rust (rust/swcore/src/shader_archive.rs, every offset checked); the set stays here
+typedef struct {
+    void *set;
+    int (*add_shader)(void *, int, const uint8_t *, size_t, const uint8_t *, size_t, int);
+    void (*add_program)(void *, int, int, int, int);
+    int (*add_source)(void *, const char *);
+} SaHooks;
+void sw_shader_archive_scan(const SaHooks *h, const char *path, const uint8_t *d, size_t n, int depth);
+void sw_shader_archive_bnsh_all(const SaHooks *h, const uint8_t *d, size_t n, int source);
+static int hook_shader(void *s, int stage, const uint8_t *code, size_t size, const uint8_t *ctl, size_t csz, int src) {
+    return add_shader(s, stage, code, size, ctl, csz, src);
+}
+static void hook_program(void *s, int vs, int fs, int cs, int src) { add_program(s, vs, fs, cs, src); }
+static int hook_source(void *s, const char *path) { return add_source(s, path); }
+static SaHooks hooks(SaSet *set) { return (SaHooks){set, hook_shader, hook_program, hook_source}; }
+#define bnsh_all(set, d, n, source) do { SaHooks h_ = hooks(set); sw_shader_archive_bnsh_all(&h_, d, n, source); } while (0)
+#endif
+
 static void scan_data(SaSet *set, const char *path, const uint8_t *d, size_t n, int depth) {
+#ifdef SW_RUST
+    SaHooks h = hooks(set);
+    sw_shader_archive_scan(&h, path, d, n, depth);
+    return;
+#endif
     if (n < 16 || depth > 4) return;
     if (!memcmp(d, "Yaz0", 4)) {
         size_t m = 0;

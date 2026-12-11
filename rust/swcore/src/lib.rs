@@ -1,4 +1,5 @@
-//! BetterSavage core in Rust (pieces: the RomFS image; the Tegra block-linear layout, runtime/nvn/tegra.c). First piece: the game's RomFS image served straight from the romfs/ folder
+//! BetterSavage core in Rust (pieces: the RomFS image; the Tegra block-linear layout, runtime/nvn/tegra.c; the shader
+//! archive parsers, runtime/nvn/shader_archive.c; LZ4, runtime/lz4.h). First piece: the game's RomFS image served straight from the romfs/ folder
 //! (the C version is runtime/romfs_image.c + romfs_layout in runtime/romfs_build.c; same C ABI as
 //! runtime/romfs_image.h, so the runtime links either). The header and tables are laid out in memory exactly as the
 //! C builder lays them out (byte-identical image), and each file's data is read from its own file.
@@ -7,7 +8,9 @@
 
 extern crate alloc;
 
+pub mod lz4;
 pub mod romfs;
+pub mod shader_archive;
 mod sys;
 pub mod tegra;
 

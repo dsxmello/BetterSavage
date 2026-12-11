@@ -89,10 +89,12 @@ file(GLOB RT_SRC CONFIGURE_DEPENDS
     ${SW}/runtime/nvn/*.c ${SW}/runtime/nvn/maxwell/*.c
     ${SW}/runtime/nvn/vulkan/*.c ${SW}/runtime/nvn/vulkan/*.cpp)
 # SW_RUST (ps4/build.sh SW_RUST=1): the Rust core (rust/swcore, no_std, its OS calls in runtime/swcore_sys.c) in place
-# of the C files it replaces: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c).
+# of the C files it replaces: the RomFS image (romfs_image.c), the Tegra block-linear layout (nvn/tegra.c), the
+# shader archive parsers (nvn/shader_archive.c with SW_RUST).
 option(SW_RUST "Rust core (rust/swcore)" OFF)
 if (SW_RUST)
     list(REMOVE_ITEM RT_SRC ${SW}/runtime/romfs_image.c ${SW}/runtime/nvn/tegra.c)
+    set_source_files_properties(${SW}/runtime/nvn/shader_archive.c ${SW}/runtime/loader.c PROPERTIES COMPILE_DEFINITIONS SW_RUST)  # (shader archive parsers, LZ4)
 endif ()
 file(GLOB UI_SRC CONFIGURE_DEPENDS ${SW}/runtime/ui/*.mm)
 set(IMGUI_SRC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp

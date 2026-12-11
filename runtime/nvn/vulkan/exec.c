@@ -982,7 +982,7 @@ static bool uubs_full, ubo_direct_used;  // (no room: every constant buffer copi
 static bool ubo_direct_on(void) {
     static int on = -1;
     if (on < 0) {
-        on = 1;
+        on = 1;  // (SYNC_LAG 1/3: those the game rewrites in place copied, lag_dynamic)
         if (getenv("SAVAGEWIND_VK_UBO_DIRECT")) on = atoi(getenv("SAVAGEWIND_VK_UBO_DIRECT")) != 0;
         LOG("[vk] constant buffers %s\n", on ? "read in place from the guest heap" : "copied");
     }
@@ -3907,6 +3907,53 @@ static inline bool lag_copy(void) {
     return lag && pass_out;
 }
 
+// SYNC_LAG 1/3 in the scene too: the game rewrites some vertex, index and constant buffers every frame (rain, particles,
+// the grass around Link) once it waited for the frame's fence - which no longer means the GPU drew it. Read in place,
+// the GPU drew them half-new: white glare on the grass around Link (with the worker, whose translation runs further
+// ahead of the GPU; PC, 2 runs of 230 s each way: glare in 3 of 4 runs -> none) and, the constant buffers of which
+// the game changes a few values, pink clouds for a frame. (Copying every constant buffer fixed those too, but cost the
+// PS4 41 -> 33 fps.) A range whose contents (4 words sampled) changed since the frame it
+// was last seen in is copied from then on, until 64 frames pass without a change. (Unlocked: both translating threads
+// look; a torn entry only costs a copy or misses one change.) SAVAGEWIND_VK_LAG_DYNAMIC=0: off.
+#define LAGDYN_N 4096
+static struct { uint64_t addr, sample, frame, quiet; } lagdyn[2][LAGDYN_N];  // vertices and indices; constant buffers
+static uint64_t lag_sample(uint64_t addr, uint64_t size, int ubo) {
+    if (ubo) return vk_hash_bytes((const void *)(uintptr_t)addr, size);  // (a few values of a big one change: all of it)
+    const uint64_t *w = (const uint64_t *)(uintptr_t)(addr & ~7ull);
+    uint64_t n = size >> 3;
+    if (!n) n = 1;
+    return w[0] * 0x9E3779B97F4A7C15ull ^ w[n / 4] * 0xC2B2AE3D27D4EB4Full ^ w[n / 2] * 0x165667B19E3779F9ull ^ w[n - 1];
+}
+static bool lag_dynamic_slow(uint64_t addr, uint64_t size, int ubo) {
+    extern uint64_t vk_frame_counter(void);
+    uint64_t f = vk_frame_counter();
+    __typeof__(lagdyn[0][0]) *e = &lagdyn[ubo][(uint32_t)((addr >> 4) * 0x9E3779B1u) >> 20];
+    if (e->addr != addr) { *e = (__typeof__(*e)){addr, lag_sample(addr, size, ubo), f, 64}; return false; }
+    if (e->frame != f) {  // (sampled once a frame)
+        uint64_t smp = lag_sample(addr, size, ubo);
+        // (rewritten in place: changed since the frame just before. A buffer the game rings through - another address
+        // each frame, back a few frames later with new data - is never seen in two frames in a row: read in place)
+        if (e->sample != smp && e->frame + 1 == f) e->quiet = 0;
+        else if (e->quiet < 64) e->quiet++;
+        e->sample = smp, e->frame = f;
+    }
+    return e->quiet < 64;
+}
+static inline bool lag_dynamic(uint64_t addr, uint64_t size, int ubo) {
+#ifdef __ORBIS__
+    // (PS4: out. Even off it cost ~2 fps on the console - the queue thread's draw loop, 37.8 -> 35.6 in the same
+    // scene; 31 fps on. The console runs as 01.91 did: constant buffers and vertices read in place)
+    (void)addr, (void)size, (void)ubo;
+    return false;
+#endif
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        extern int nvn_sync_lag(void);
+        on = (nvn_sync_lag() == 1 || nvn_sync_lag() == 3) && !(getenv("SAVAGEWIND_VK_LAG_DYNAMIC") && !atoi(getenv("SAVAGEWIND_VK_LAG_DYNAMIC")));
+    }
+    return on && lag_dynamic_slow(addr, size, ubo);
+}
+
 // A constant buffer read in place (ubo_direct_on), or false: copy it
 static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     if (!ubo_direct_on() || (addr & (g_vk.props.limits.minUniformBufferOffsetAlignment - 1)) || uubs_overlaps(addr, addr + size)  // (a power of two, Vulkan spec: no 64-bit division a draw)
@@ -3914,7 +3961,7 @@ static bool ubo_direct(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
         return false;
     VkBuffer b;
     VkDeviceSize off;
-    if (!guest_direct(addr, size, &b, &off)) return false;
+    if (!guest_direct(addr, size, &b, &off) || lag_dynamic(addr, size, 1)) return false;
     if (!ubo_direct_used) ubo_direct_used = true;  // (stored only when it changes: both translating threads pass here, and its cache line holds flags every command reads)
     *out = (VkDescriptorBufferInfo){b, off, size};
     return true;
@@ -5629,7 +5676,7 @@ have_pipe:
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && !lag_copy() && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            if (iaddr % isz == 0 && !lag_copy() && guest_direct(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off) && !lag_dynamic(iaddr, (uint64_t)count * isz, 0)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
@@ -5670,7 +5717,7 @@ have_pipe:
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
-            if (v.addr && v.size && !lag_copy() && guest_direct(v.addr, v.size, &dbuf, &doff)) {
+            if (v.addr && v.size && !lag_copy() && guest_direct(v.addr, v.size, &dbuf, &doff) && !lag_dynamic(v.addr, v.size, 0)) {
                 if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
                     vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
                     dc.vbuf[s] = dbuf; dc.voff[s] = doff;
@@ -7782,3 +7829,4 @@ void backend_execute(uint64_t handle) {
     else renderer_submit();
     gpu_unlock();
 }
+
