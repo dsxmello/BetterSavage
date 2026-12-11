@@ -158,7 +158,11 @@ __thread RtDcacheEnt rt_dcache[DCACHE];
 #define dcache rt_dcache
 
 // (HLE functions and overrides are host functions in the C convention: called through these, which find them by pc)
-static SW_GUEST_CC void hle_tramp(Cpu *c) { hle_slots[(c->pc - HLE_BASE) / 16].fn(c); }
+// (every HLE call passes here, cached or not: a reboot's safe point)
+static SW_GUEST_CC void hle_tramp(Cpu *c) {
+    rt_unwind_point();
+    hle_slots[(c->pc - HLE_BASE) / 16].fn(c);
+}
 static SW_GUEST_CC void hle_unimpl_tramp(Cpu *c) { hle_unimplemented(c); }
 static SW_GUEST_CC void override_tramp(Cpu *c) {
     for (int i = 0; i < override_count; i++)
@@ -167,18 +171,23 @@ static SW_GUEST_CC void override_tramp(Cpu *c) {
 
 static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
+    GuestFn f = NULL;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
-        rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_tramp;
-            unimpl_pc = pc;
-            return hle_unimpl_tramp;
+            if (!hle_slots[i].fn) {
+                rt_unwind_point();
+                unimpl_pc = pc;
+                return hle_unimpl_tramp;
+            }
+            f = hle_tramp;  // (cached: ~22% of the game's indirect calls are NVN's, which missed every time)
         }
     }
-    for (int i = 0; i < override_count; i++)
-        if (overrides[i].addr == pc) return override_tramp;
-    GuestFn f = dispatch_lookup(pc);
+    if (!f) {
+        for (int i = 0; i < override_count; i++)
+            if (overrides[i].addr == pc) return override_tramp;
+        f = dispatch_lookup(pc);
+    }
     if (!f) {
         uint64_t off;
         const char *s = loader_symbol_at(c->x[30], &off);
